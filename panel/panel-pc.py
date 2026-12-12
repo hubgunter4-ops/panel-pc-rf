@@ -1141,6 +1141,102 @@ def calibrar_ppm(cfg, freq_mhz=None):
     return f"PPM medido contra {freq} MHz: {cfg['ppm']} (guardado en config)"
 
 
+
+def detectar_emisoras_fm(puntos, maximo=5):
+    """Emisoras FM fuertes: picos en la rejilla de 0.2 MHz (décimas impares)."""
+    if not puntos:
+        return []
+    dbs = sorted(db for _, db in puntos)
+    umbral = dbs[len(dbs) // 2] + 12
+    candidatas = []
+    freq = 88.1
+    while freq <= 107.9:
+        ventana = [db for f, db in puntos if abs(f / 1e6 - freq) <= 0.1]
+        if ventana and max(ventana) >= umbral:
+            candidatas.append((round(freq, 1), max(ventana)))
+        freq = round(freq + 0.2, 1)
+    candidatas.sort(key=lambda c: c[1], reverse=True)
+    elegidas = []
+    for freq, db in candidatas:
+        if all(abs(freq - e[0]) >= 0.6 for e in elegidas):
+            elegidas.append((freq, db))
+        if len(elegidas) >= maximo:
+            break
+    return elegidas
+
+
+def modo_calibracion_rtl(cfg, log=print):
+    """Modo calibración RTL: PPM multi-emisora con verificación.
+
+    1. Busca las emisoras FM más fuertes del entorno.
+    2. Mide el desfase del cristal contra cada una (centroide).
+    3. Guarda la mediana en config y en ppm.txt (compatible kit Termux).
+    4. Verifica el residual re-midiendo con la corrección aplicada.
+    """
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    log("Calibración RTL: buscando emisoras FM fuertes…")
+    destino = "/tmp/panel-calibracion-fm.csv"
+    codigo, out = correr(["rtl_power", "-f", "88M:108M:100k", "-g", "40",
+                          "-i", "1", "-1", destino], timeout=90)
+    if codigo != 0 or not os.path.exists(destino):
+        return f"rtl_power falló: {out.splitlines()[-1] if out else codigo}"
+    emisoras = detectar_emisoras_fm(leer_rtl_power(destino))
+    if not emisoras:
+        return ("sin emisoras FM suficientes para calibrar; "
+                "acerca la antena o prueba la calibración simple (opción 22)")
+    log(f"Emisoras candidatas: "
+        + ", ".join(f"{f} MHz ({db:.0f} dB)" for f, db in emisoras))
+    mediciones = []
+    for freq, _db in emisoras:
+        destino = "/tmp/panel-calibracion-fina.csv"
+        codigo, _ = correr(
+            ["rtl_power", "-f", f"{freq-0.5:.1f}M:{freq+0.5:.1f}M:5k",
+             "-g", "40", "-i", "1", "-1", destino], timeout=60)
+        if codigo != 0 or not os.path.exists(destino):
+            continue
+        ppm = centroide_ppm(leer_rtl_power(destino), freq * 1e6)
+        if ppm is not None and abs(ppm) < 300:
+            mediciones.append((freq, ppm))
+            log(f"  {freq} MHz -> {ppm:+.1f} ppm")
+    if not mediciones:
+        return "ninguna medición válida; revisa antena y ganancia"
+    valores = sorted(p for _, p in mediciones)
+    mediana = valores[len(valores) // 2]
+    dispersion = valores[-1] - valores[0]
+    cfg["ppm"] = round(mediana)
+    guardar_config(cfg)
+    try:
+        with open(os.path.join(BASE, "ppm.txt"), "w", encoding="utf-8") as f:
+            f.write(f"{cfg['ppm']}\n")
+    except OSError:
+        pass
+    # Verificación: re-medir la emisora más fuerte con corrección aplicada.
+    freq = mediciones[0][0]
+    destino = "/tmp/panel-calibracion-verifica.csv"
+    codigo, _ = correr(
+        ["rtl_power", "-f", f"{freq-0.5:.1f}M:{freq+0.5:.1f}M:5k",
+         "-g", "40", "-p", str(cfg["ppm"]), "-i", "1", "-1", destino],
+        timeout=60)
+    residual = None
+    if codigo == 0 and os.path.exists(destino):
+        residual = centroide_ppm(leer_rtl_power(destino), freq * 1e6)
+    lineas = [f"{f} MHz: {p:+.1f} ppm" for f, p in mediciones]
+    lineas += ["",
+               f"PPM adoptado (mediana): {cfg['ppm']}  "
+               f"(dispersión {dispersion:.1f} ppm, "
+               f"{len(mediciones)} emisoras)",
+               "Guardado en config y en panel/ppm.txt",
+               (f"Residual tras corregir en {freq} MHz: {residual:+.1f} ppm"
+                if residual is not None else
+                "Residual no verificado (rtl_power sin datos)"),
+               "Nota: el cristal deriva con la temperatura; "
+               "recalibra tras 10 min de uso continuo."]
+    return caja("MODO CALIBRACIÓN RTL", lineas)
+
 def paso_sdr_iq(cfg, paso, log):
     """12. Grabación IQ cruda .cu8 con fecha."""
     freq = float(paso.get("freq_mhz", 915))
@@ -1849,6 +1945,11 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("k"), ord("K")):
+                curses.endwin()
+                print(modo_calibracion_rtl(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
             elif tecla in (ord("f"), ord("F")):
                 curses.endwin()
                 print(mostrar_frecuencias(cfg, limite=40))
@@ -2140,6 +2241,7 @@ def menu(cfg):
             " 20. Escucha FM con audio  21. Decodificador 433",
             " 22. Calibrar PPM          23. Grabación IQ",
             " 34. Frecuencias del entorno (listado RF)",
+            " 35. Modo calibración RTL (PPM multi-emisora)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2252,6 +2354,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "35":
+                print(modo_calibracion_rtl(cfg, log))
             elif op == "34":
                 print(mostrar_frecuencias(cfg, limite=40))
             elif op == "33":
@@ -2442,6 +2546,13 @@ def probar():
           and servicio_rf(1090) == "ADS-B 1090")
     check("rf: listado degrada sin registro",
           isinstance(frecuencias_entorno(cfg), list))
+    puntos_fm = [(88e6 + i * 100e3, -30.0) for i in range(200)]
+    puntos_fm[105] = (98.5e6, 20.0)
+    puntos_fm[45] = (92.5e6, 15.0)
+    emisoras = detectar_emisoras_fm(puntos_fm)
+    check("calibración: detecta emisoras FM fuertes",
+          emisoras and emisoras[0][0] == 98.5
+          and any(f == 92.5 for f, _ in emisoras))
     # liberar_dongle: el rtl_tcp propio se detiene; el ajeno solo avisa
     cfg_libre = dict(cfg, rtl_tcp_puerto=0)
     _RTL_TCP_PROCESO[0] = subprocess.Popen(["sleep", "30"])
@@ -2472,6 +2583,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "calibracion":
+            print(modo_calibracion_rtl(cfg))
+            return 0
         if cmd == "frecuencias":
             print(mostrar_frecuencias(cfg, limite=40))
             return 0

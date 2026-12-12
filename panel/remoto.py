@@ -209,6 +209,7 @@ ACCIONES = {
     "espectro": accion_espectro,
     "historial": lambda p: accion_historial(),
     "frecuencias": lambda p: panel.mostrar_frecuencias(cfg, limite=40),
+    "calibracion": lambda p: capturar(panel.modo_calibracion_rtl, cfg),
     "informe": lambda p: accion_informe(),
 }
 
