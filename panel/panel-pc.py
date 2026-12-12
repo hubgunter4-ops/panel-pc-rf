@@ -45,8 +45,8 @@ CONFIG_PATH = os.path.join(BASE, "panel-pc-config.json")
 LOG_DIR = os.path.join(BASE, "capturas")
 
 CONFIG_DEFECTO = {
-    "interfaz_wifi": "wlan0",
-    "interfaz_monitor": "wlan0mon",
+    "interfaz_wifi": "wlp2s0f0",
+    "interfaz_monitor": "wlp2s0f0mon",
     "carpeta_capturas": LOG_DIR,
     "ppm": None,
     "rtl_tcp_host": "127.0.0.1",
