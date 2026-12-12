@@ -3240,10 +3240,38 @@ def _crear_servidor_web_3d(cfg, puerto=8770):
                     capas = list(_csv.DictReader(f))[-120:]
             except OSError:
                 capas = []
+        # Correlación: frecuencias que aparecen juntas en los mismos
+        # barridos del registro (co-ocurrencia / barridos compartidos).
+        correlaciones = []
+        por_barrido = {}
+        for fila in _filas_registro(cfg):
+            try:
+                freq = round(float(fila.get("pico_freq_mhz")
+                                   or fila["freq_mhz"]), 2)
+            except (KeyError, TypeError, ValueError):
+                continue
+            por_barrido.setdefault(fila.get("sweep_id", "?"),
+                                   set()).add(freq)
+        conteo, juntos = {}, {}
+        for freqs in por_barrido.values():
+            for f in freqs:
+                conteo[f] = conteo.get(f, 0) + 1
+            ordenadas = sorted(freqs)
+            for i, a in enumerate(ordenadas):
+                for b in ordenadas[i + 1:]:
+                    juntos[(a, b)] = juntos.get((a, b), 0) + 1
+        for (a, b), n in juntos.items():
+            if n >= 2:
+                correlaciones.append({
+                    "a": a, "b": b,
+                    "fuerza": round(n / max(conteo[a], conteo[b]), 2),
+                    "juntos": n})
+        correlaciones.sort(key=lambda c: -c["fuerza"])
         return {
             "capas": capas,
             "frecuencias": frecuencias_entorno(cfg, limite=20),
             "dispositivos": list(leer_dispositivos_rtl(cfg).values()),
+            "correlaciones": correlaciones[:40],
         }
 
     pagina = """<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
@@ -3288,6 +3316,11 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 </div></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
+const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
+'70 cm / ISM 433':'#ff6b9d','ISM 915 (ELRS/Crossfire MX)':'#7CFC98',
+'ADS-B 1090':'#6bb8ff','LTE 700':'#c792ff','GSM850 bajada':'#ffd166',
+'GSM900 bajada':'#ffd166','2 m radioaficionado':'#4dd0e1'};
+function colorServicio(s){return COLORES_SERVICIO[s]||'#9fb4ff';}
 // Constelación 3D del registro: arrastrar rotar · rueda zoom
 let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[];
 const lienzo=document.getElementById('c');
@@ -3310,8 +3343,8 @@ function dibujarConstelacion(d){
       (Math.log10(1766)-Math.log10(24))*Math.PI*2;
     const rad=50+Math.min(1,f.pico_db/70)*230;
     puntos3d.push({x:Math.cos(a)*rad,y:90-i*7,z:Math.sin(a)*rad,
-      etiqueta:i<10?f.freq_mhz.toFixed(1):'',servicio:f.servicio,
-      color:'#ffb454',r:2.5+Math.min(6,(f.veces||1))});});
+      etiqueta:i<10?f.freq_mhz.toFixed(1):'',servicio:f.servicio,freq:f.freq_mhz,
+      color:colorServicio(f.servicio),r:2.5+Math.min(6,(f.veces||1))});});
   // Repulsión: separar puntos pegados
   for(let paso=0;paso<24;paso++)for(let i=0;i<puntos3d.length;i++)
     for(let j=i+1;j<puntos3d.length;j++){
@@ -3328,6 +3361,23 @@ function dibujarConstelacion(d){
     if(puntos3d[i].servicio!==puntos3d[j].servicio)continue;
     ctx.beginPath();ctx.moveTo(proj[i][0],proj[i][1]);
     ctx.lineTo(proj[j][0],proj[j][1]);ctx.stroke();}
+  // Correlación: líneas entre frecuencias que aparecen juntas
+  const porFreq={};puntos3d.forEach((p,i)=>porFreq[p.freq]=i);
+  (d.correlaciones||[]).forEach(c=>{
+    const i=porFreq[c.a],j=porFreq[c.b];
+    if(i===undefined||j===undefined)return;
+    ctx.strokeStyle=`rgba(255,255,255,${0.15+c.fuerza*0.6})`;
+    ctx.lineWidth=0.5+c.fuerza*2.5;ctx.beginPath();
+    ctx.moveTo(proj[i][0],proj[i][1]);ctx.lineTo(proj[j][0],proj[j][1]);
+    ctx.stroke();ctx.lineWidth=1;});
+  // Leyenda de colores por registro/servicio
+  let ly=44;ctx.font='10px monospace';
+  Object.entries(COLORES_SERVICIO).forEach(([nombre,color])=>{
+    if(!d.frecuencias.some(f=>f.servicio===nombre))return;
+    ctx.fillStyle=color;ctx.beginPath();ctx.arc(46,ly-3,4,0,7);ctx.fill();
+    ctx.fillStyle='#d7e3f4';ctx.fillText(nombre,56,ly);ly+=15;});
+  ctx.fillStyle='#9fb4ff';ctx.beginPath();ctx.arc(46,ly-3,4,0,7);ctx.fill();
+  ctx.fillStyle='#d7e3f4';ctx.fillText('otros / sin atribuir',56,ly);
   // Estela de capas live en profundidad
   const capas=d.capas.slice(-40).map((c,i)=>proyectar(
     {x:-420+i*21,y:150-(parseFloat(c.pico_db)||0)*2.4,z:-160+i*8},W,H));
