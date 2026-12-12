@@ -3821,6 +3821,50 @@ def lanzar_sdrangel(cfg, log=print):
             "ciérralo antes de medir con el panel (registro, live, 3D).")
 
 
+def configurar_entorno(cfg, log=print):
+    """Configura y verifica el entorno del panel en esta máquina.
+
+    Crea carpetas, deja config con valores por defecto detectados
+    (interfaz WiFi real), revisa herramientas y dongle, y devuelve
+    checklist con lo que falta y el comando para resolverlo.
+    """
+    lineas = []
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    lineas.append(f"[OK] capturas: {cfg['carpeta_capturas']}")
+    detectar_interfaces_wifi(cfg)
+    lineas.append(f"[OK] interfaz WiFi: {cfg.get('interfaz_wifi')} "
+                  f"(monitor {cfg.get('interfaz_monitor')})")
+    guardar_config(cfg)
+    lineas.append(f"[OK] config guardada: {CONFIG_PATH}")
+    dongle = detectar_sdr(cfg)
+    lineas.append(("[OK] " if dongle.get("ok") else "[!] ")
+                  + f"dongle RTL2832: {dongle.get('detalle', dongle)}")
+    faltan = [h for h in HERRAMIENTAS if not shutil.which(h)]
+    if faltan:
+        lineas.append(f"[!] herramientas faltantes: {', '.join(faltan)}")
+        lineas.append("    instala con menú 29 o: python3 main.py instalar")
+    else:
+        lineas.append("[OK] herramientas completas")
+    for nombre, ejecutable, paquete in (
+            ("GQRX", "gqrx", "gqrx-sdr"), ("SDRangel", "sdrangel", "sdrangel"),
+            ("dump1090", "dump1090", "dump1090-mutability"),
+            ("rtl_433", "rtl_433", "rtl-433")):
+        if shutil.which(ejecutable):
+            lineas.append(f"[OK] {nombre} instalado")
+        else:
+            lineas.append(f"[!] {nombre} no instalado: "
+                          f"sudo apt install {paquete}")
+    blacklist = "/etc/modprobe.d/blacklist-rtl2832.conf"
+    lineas.append(("[OK] blacklist DVB presente" if os.path.exists(blacklist)
+                   else "[!] sin blacklist DVB: el instalador (menú 29) "
+                        "la escribe; sin ella el dongle puede fallar"))
+    lineas.append(f"[OK] PPM: {cfg.get('ppm')} "
+                  "(calibra con menú 35 si es None)")
+    lineas.append("[OK] localhost 3D: python3 main.py todo3d "
+                  "→ http://127.0.0.1:8770/")
+    return caja("CONFIGURACIÓN DEL ENTORNO", lineas)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -3857,6 +3901,7 @@ def menu(cfg):
             " 45. Lanzar SDRangel (gráfico, usa el dongle)",
             " 46. TODO 3D en una terminal (mide + sirve + abre navegador)",
             " 47. Lanzar GQRX (gráfico, usa el dongle)",
+            " 48. Configurar entorno (verificar e inicializar)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3969,6 +4014,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "48":
+                print(configurar_entorno(cfg, log))
             elif op == "47":
                 print(lanzar_gqrx(cfg, log))
             elif op == "46":
@@ -4278,6 +4325,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "entorno":
+            print(configurar_entorno(cfg))
+            return 0
         if cmd == "gqrx":
             print(lanzar_gqrx(cfg))
             return 0
