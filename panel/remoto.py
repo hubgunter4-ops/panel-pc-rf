@@ -212,6 +212,8 @@ ACCIONES = {
     "calibracion": lambda p: capturar(panel.modo_calibracion_rtl, cfg),
     "sintonizar": lambda p: panel.espectro_zoom(
         cfg, float(p.get("freq_mhz", 98.5))),
+    "dispositivos": lambda p: panel.mostrar_dispositivos_rtl(cfg),
+    "nfc": lambda p: panel.mostrar_registro_nfc(cfg),
     "informe": lambda p: accion_informe(),
 }
 

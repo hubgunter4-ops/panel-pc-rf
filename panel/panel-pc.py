@@ -2754,6 +2754,121 @@ def dashboard_live(cfg):
     return curses.wrapper(principal)
 
 
+# ------------------------------------------- registro NFC y dispositivos RTL
+
+def mostrar_registro_nfc(cfg, limite=20):
+    """Registro NFC leído por el teléfono (el dongle no llega a 13.56 MHz).
+
+    Lee nfc-registro.csv sincronizado desde Termux (panel/ o capturas/).
+    """
+    import csv as _csv
+    for ruta in (os.path.join(BASE, "nfc-registro.csv"),
+                 os.path.join(cfg["carpeta_capturas"], "nfc-registro.csv")):
+        if os.path.exists(ruta):
+            try:
+                with open(ruta, newline="", encoding="utf-8") as f:
+                    filas = list(_csv.DictReader(f))
+            except OSError:
+                filas = []
+            if filas:
+                lineas = [f"{f.get('fecha_hora', '')[:16]:<16} "
+                          f"{f.get('id', '?'):<16} {f.get('tipo_tag', '')} "
+                          f"{(f.get('uri') or f.get('payloads') or '')[:30]}"
+                          for f in filas[-limite:]]
+                return caja(f"REGISTRO NFC ({len(filas)} lecturas)", lineas)
+    return ("Sin registro NFC todavía. El RTL2832 no recibe 13.56 MHz; "
+            "el NFC lo lee tu teléfono: en Termux corre nfc-registro.py "
+            "del kit y sincroniza nfc-registro.csv (opción 32 o control "
+            "remoto subir), y aquí aparecerá el listado.")
+
+
+def _ruta_dispositivos(cfg):
+    return os.path.join(cfg["carpeta_capturas"], "dispositivos-rtl.csv")
+
+
+def leer_dispositivos_rtl(cfg):
+    import csv as _csv
+    ruta = _ruta_dispositivos(cfg)
+    if not os.path.exists(ruta):
+        return {}
+    try:
+        with open(ruta, newline="", encoding="utf-8") as f:
+            return {f["clave"]: f for f in _csv.DictReader(f)}
+    except OSError:
+        return {}
+
+
+def registrar_dispositivos_rtl(cfg, segundos=60, log=print):
+    """Escucha rtl_433 y registra dispositivos inalámbricos del entorno.
+
+    Registro persistente en capturas/dispositivos-rtl.csv: primera vez,
+    última vez, conteo y último dato (temperatura, batería, etc.).
+    """
+    import csv as _csv
+    if not shutil.which("rtl_433"):
+        return "rtl_433 no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    cmd = ["timeout", str(segundos), "rtl_433", "-f", "433.92M",
+           "-f", "868M", "-f", "915M", "-H", "10", "-F", "json"]
+    if cfg.get("ppm") is not None:
+        cmd += ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    _, out = correr(cmd, timeout=segundos + 15)
+    dispositivos = leer_dispositivos_rtl(cfg)
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    nuevos = 0
+    for linea in out.splitlines():
+        datos = parsear_rtl433(linea)
+        if not datos:
+            continue
+        clave = f"{datos.get('model')}|{datos.get('id', '?')}|" \
+                f"{datos.get('channel', '')}"
+        dato = ", ".join(f"{k}={v}" for k, v in datos.items()
+                         if k not in ("time", "model", "id", "channel",
+                                      "mic", "mod", "freq", "rssi", "snr",
+                                      "noise"))[:60]
+        if clave in dispositivos:
+            entrada = dispositivos[clave]
+            entrada["ultima_vez"] = ahora
+            entrada["veces"] = str(int(entrada.get("veces", 0)) + 1)
+            entrada["ultimo_dato"] = dato
+        else:
+            dispositivos[clave] = {
+                "clave": clave, "modelo": datos.get("model", "?"),
+                "id": str(datos.get("id", "?")),
+                "primera_vez": ahora, "ultima_vez": ahora,
+                "veces": "1", "ultimo_dato": dato}
+            nuevos += 1
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    campos = ["clave", "modelo", "id", "primera_vez", "ultima_vez",
+              "veces", "ultimo_dato"]
+    with open(_ruta_dispositivos(cfg), "w", newline="",
+              encoding="utf-8") as f:
+        w = _csv.DictWriter(f, fieldnames=campos)
+        w.writeheader()
+        for entrada in dispositivos.values():
+            w.writerow({c: entrada.get(c, "") for c in campos})
+    return (f"{nuevos} dispositivos nuevos; registro total "
+            f"{len(dispositivos)} en {_ruta_dispositivos(cfg)}\n"
+            + mostrar_dispositivos_rtl(cfg))
+
+
+def mostrar_dispositivos_rtl(cfg, limite=25):
+    dispositivos = leer_dispositivos_rtl(cfg)
+    if not dispositivos:
+        return ("Sin dispositivos registrados: corre el registro RTL "
+                "(menú 39) cerca de sensores/mandos 433-915 MHz.")
+    ordenados = sorted(dispositivos.values(),
+                       key=lambda e: e.get("ultima_vez", ""), reverse=True)
+    lineas = [f"{e['modelo'][:26]:<26} id={e['id']:<8} x{e['veces']:<4} "
+              f"últ. {e['ultima_vez'][:16]}  {e['ultimo_dato'][:28]}"
+              for e in ordenados[:limite]]
+    return caja(f"DISPOSITIVOS INALÁMBRICOS RTL ({len(dispositivos)})",
+                lineas)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2782,6 +2897,7 @@ def menu(cfg):
             " 36. Sintonizador por frecuencia recibida",
             " 37. Visuales RTL (cascada, calor, radar, IQ…)",
             " 38. Dashboard modo live (espectro + cascada en vivo)",
+            " 39. Registrar dispositivos RTL (rtl_433)  40. Registro NFC",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2894,6 +3010,10 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "40":
+                print(mostrar_registro_nfc(cfg))
+            elif op == "39":
+                print(registrar_dispositivos_rtl(cfg, 60, log))
             elif op == "38":
                 dashboard_live(cfg)
             elif op == "37":
@@ -3111,6 +3231,9 @@ def probar():
           and isinstance(ocupacion_servicios(cfg), str)
           and isinstance(mapa_adsb(cfg), str)
           and len(VISUALES_RTL) == 7)
+    check("registro: NFC y dispositivos degradan sin datos",
+          isinstance(mostrar_registro_nfc(cfg), str)
+          and isinstance(mostrar_dispositivos_rtl(cfg), str))
     # liberar_dongle: el rtl_tcp propio se detiene; el ajeno solo avisa
     cfg_libre = dict(cfg, rtl_tcp_puerto=0)
     _RTL_TCP_PROCESO[0] = subprocess.Popen(["sleep", "30"])
@@ -3141,6 +3264,16 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "dispositivos":
+            if len(argv) > 2 and argv[2] == "registrar":
+                seg = int(argv[3]) if len(argv) > 3 and argv[3].isdigit() else 60
+                print(registrar_dispositivos_rtl(cfg, seg))
+            else:
+                print(mostrar_dispositivos_rtl(cfg))
+            return 0
+        if cmd == "nfc":
+            print(mostrar_registro_nfc(cfg))
+            return 0
         if cmd == "live":
             return dashboard_live(cfg)
         if cmd == "visual":
