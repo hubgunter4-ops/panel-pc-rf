@@ -1387,12 +1387,19 @@ def tui(cfg):
         if h < 3 or w < 10:
             return
         win.attron(color)
-        win.addstr(y, x, "╭" + "─" * (w - 2) + "╮")
+        # addstr en la última columna/fila lanza curses.error en muchas
+        # terminales (no puede avanzar el cursor): cada trazo va protegido.
+        trazos = [(y, x, "╭" + "─" * (w - 2) + "╮"),
+                  (y + h - 1, x, "╰" + "─" * (w - 2) + "╯"),
+                  (y, x + 2, f" {titulo} ")]
         for i in range(1, h - 1):
-            win.addstr(y + i, x, "│")
-            win.addstr(y + i, x + w - 1, "│")
-        win.addstr(y + h - 1, x, "╰" + "─" * (w - 2) + "╯")
-        win.addstr(y, x + 2, f" {titulo} ")
+            trazos.append((y + i, x, "│"))
+            trazos.append((y + i, x + w - 1, "│"))
+        for ty, tx, s in trazos:
+            try:
+                win.addstr(ty, tx, s)
+            except Exception:
+                pass
         win.attroff(color)
 
     def texto(win, y, x, s, color=0, ancho=None):
@@ -1528,7 +1535,7 @@ def tui(cfg):
             texto(win, 0, max(0, ancho - len(mensaje) - 1), mensaje, C["aviso"])
 
             col_izq = ancho * 55 // 100
-            col_der = ancho - col_izq
+            col_der = ancho - col_izq - 1  # -1: no tocar la última columna
 
             # --- panel CPU (izquierda arriba)
             nucleos = sorted([k for k in uso if k != "cpu"],
