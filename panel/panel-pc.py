@@ -3288,48 +3288,69 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 </div></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
-// Constelación 3D del registro: arrastrar para rotar
-let rotX=-0.4,rotY=0.6,arrastrando=false,px=0,py=0,puntos3d=[];
+// Constelación 3D del registro: arrastrar rotar · rueda zoom
+let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[];
 const lienzo=document.getElementById('c');
 lienzo.addEventListener('pointerdown',e=>{arrastrando=true;px=e.clientX;py=e.clientY;});
 window.addEventListener('pointerup',()=>arrastrando=false);
 window.addEventListener('pointermove',e=>{if(!arrastrando)return;
   rotY+=(e.clientX-px)*0.01;rotX+=(e.clientY-py)*0.01;px=e.clientX;py=e.clientY;});
+lienzo.addEventListener('wheel',e=>{e.preventDefault();
+  zoom=Math.max(0.4,Math.min(2.5,zoom*(e.deltaY<0?1.1:0.9)));},{passive:false});
 function proyectar(p,W,H){
   const cy=Math.cos(rotY),sy=Math.sin(rotY),cx=Math.cos(rotX),sx=Math.sin(rotX);
   let x=p.x*cy-p.z*sy,z=p.x*sy+p.z*cy,y=p.y*cx-z*sx;z=p.y*sx+z*cx;
-  const esc=340/(340+z);return[W/2+x*esc,H/2+y*esc,esc];}
+  const esc=340/(340+z)*zoom;return[W/2+x*esc,H/2+y*esc,esc];}
 function dibujarConstelacion(d){
   const ctx=lienzo.getContext('2d'),W=1100,H=400;ctx.clearRect(0,0,W,H);
   puntos3d=[];
-  d.frecuencias.forEach((f,i)=>{
+  const ordenadas=[...d.frecuencias].sort((a,b)=>b.pico_db-a.pico_db);
+  ordenadas.forEach((f,i)=>{
     const a=(Math.log10(Math.max(24,f.freq_mhz))-Math.log10(24))/
       (Math.log10(1766)-Math.log10(24))*Math.PI*2;
-    const rad=60+Math.min(1,f.pico_db/70)*190;
-    puntos3d.push({x:Math.cos(a)*rad,y:-f.pico_db*1.6+60,
-      z:Math.sin(a)*rad,etiqueta:f.freq_mhz.toFixed(1),
-      color:'#ffb454',r:3+f.pico_db/18});});
-  d.capas.slice(-40).forEach((c,i)=>{
-    puntos3d.push({x:-420+i*21,y:120-(parseFloat(c.pico_db)||0)*2.2,
-      z:-140+i*7,etiqueta:'',color:'#39e6c3',r:2.5});});
-  d.dispositivos.forEach((x,i)=>{
-    puntos3d.push({x:-300+i*70,y:150,z:180,etiqueta:x.modelo,
-      color:'#c792ff',r:5});});
+    const rad=50+Math.min(1,f.pico_db/70)*230;
+    puntos3d.push({x:Math.cos(a)*rad,y:90-i*7,z:Math.sin(a)*rad,
+      etiqueta:i<10?f.freq_mhz.toFixed(1):'',servicio:f.servicio,
+      color:'#ffb454',r:2.5+Math.min(6,(f.veces||1))});});
+  // Repulsión: separar puntos pegados
+  for(let paso=0;paso<24;paso++)for(let i=0;i<puntos3d.length;i++)
+    for(let j=i+1;j<puntos3d.length;j++){
+      const a=puntos3d[i],b=puntos3d[j];
+      let dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
+      const dist=Math.sqrt(dx*dx+dy*dy+dz*dz)||1;
+      if(dist<42){const empuje=(42-dist)/dist*0.5;
+        a.x-=dx*empuje;a.y-=dy*empuje;a.z-=dz*empuje;
+        b.x+=dx*empuje;b.y+=dy*empuje;b.z+=dz*empuje;}}
   const proj=puntos3d.map(p=>proyectar(p,W,H));
-  ctx.strokeStyle='rgba(57,230,195,0.25)';
+  // Conexiones solo dentro del mismo servicio
+  ctx.strokeStyle='rgba(255,180,84,0.28)';
   for(let i=0;i<puntos3d.length;i++)for(let j=i+1;j<puntos3d.length;j++){
-    const dx=puntos3d[i].x-puntos3d[j].x,dy=puntos3d[i].y-puntos3d[j].y,
-          dz=puntos3d[i].z-puntos3d[j].z;
-    if(dx*dx+dy*dy+dz*dz<16000){ctx.beginPath();
-      ctx.moveTo(proj[i][0],proj[i][1]);ctx.lineTo(proj[j][0],proj[j][1]);
-      ctx.stroke();}}
+    if(puntos3d[i].servicio!==puntos3d[j].servicio)continue;
+    ctx.beginPath();ctx.moveTo(proj[i][0],proj[i][1]);
+    ctx.lineTo(proj[j][0],proj[j][1]);ctx.stroke();}
+  // Estela de capas live en profundidad
+  const capas=d.capas.slice(-40).map((c,i)=>proyectar(
+    {x:-420+i*21,y:150-(parseFloat(c.pico_db)||0)*2.4,z:-160+i*8},W,H));
+  ctx.strokeStyle='rgba(57,230,195,0.7)';ctx.beginPath();
+  capas.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.stroke();
+  capas.forEach(p=>{ctx.fillStyle='#39e6c3';ctx.beginPath();
+    ctx.arc(p[0],p[1],2.5*p[2],0,7);ctx.fill();});
+  // Dispositivos en anillo inferior propio
+  d.dispositivos.forEach((x,i)=>{
+    const a=i/Math.max(1,d.dispositivos.length)*Math.PI*2;
+    const p=proyectar({x:Math.cos(a)*300,y:190,z:Math.sin(a)*300},W,H);
+    ctx.fillStyle='#c792ff';ctx.shadowColor='#c792ff';ctx.shadowBlur=12;
+    ctx.beginPath();ctx.arc(p[0],p[1],5*p[2],0,7);ctx.fill();ctx.shadowBlur=0;
+    ctx.fillStyle='#d7e3f4';ctx.font='10px monospace';
+    ctx.fillText(x.modelo,p[0]+7,p[1]-5);});
   puntos3d.forEach((p,i)=>{const[x,y,esc]=proj[i];
     ctx.fillStyle=p.color;ctx.shadowColor=p.color;ctx.shadowBlur=12;
     ctx.beginPath();ctx.arc(x,y,p.r*esc,0,7);ctx.fill();ctx.shadowBlur=0;
     if(p.etiqueta){ctx.fillStyle='#d7e3f4';ctx.font='10px monospace';
       ctx.fillText(p.etiqueta,x+7,y-5);}});
   ctx.fillStyle='#7f96ad';ctx.font='11px monospace';
-  ctx.fillText('constelación del registro · arrastrar para rotar · ámbar frecuencias · cian capas live · violeta dispositivos',40,24);
+  ctx.fillText('constelación · ángulo frecuencia · radio potencia · altura recencia · arrastrar rotar · rueda zoom',40,24);
 }
 async function refrescar(){
   const d=await(await fetch('/api/datos')).json();
