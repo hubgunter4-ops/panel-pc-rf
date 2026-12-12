@@ -151,6 +151,7 @@ ocupación, NFC) funcionan con los CSV ya guardados.
 | Mapa de señales del entorno | 41 | — | `python3 main.py mapa` | acción `mapa` |
 | Gemelo digital RF | 42 | — | `python3 main.py gemelo` | acción `gemelo` |
 | Live 3D continuo | 43 | `g` | `python3 main.py live3d` | — |
+| Localhost visual 3D + listado live | 44 | — | `python3 main.py web3d` | — |
 
 Las visuales del submenú 37 (o `visual <nombre> [MHz]`):
 

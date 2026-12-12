@@ -3040,6 +3040,45 @@ def gemelo_digital_entorno(cfg):
     return caja("GEMELO DIGITAL DEL ENTORNO RF", lineas)
 
 
+def resumen_capa_live3d(banda, puntos):
+    """Resumen registrable de una capa (barrido) del live 3D."""
+    if not puntos:
+        return None
+    pico_freq, pico_db = max(puntos, key=lambda x: x[1])
+    return {"fecha_hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "banda": banda, "pico_freq_mhz": round(pico_freq / 1e6, 4),
+            "pico_db": round(pico_db, 2),
+            "media_db": round(sum(db for _, db in puntos) / len(puntos), 2),
+            "puntos": len(puntos)}
+
+
+def registrar_capa_live3d(cfg, banda, puntos):
+    """Añade la capa a capturas/live3d-registro.csv (registro continuo)."""
+    resumen = resumen_capa_live3d(banda, puntos)
+    if resumen is None:
+        return None
+    import csv as _csv
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    destino = os.path.join(cfg["carpeta_capturas"], "live3d-registro.csv")
+    nuevo = not os.path.exists(destino)
+    with open(destino, "a", newline="", encoding="utf-8") as f:
+        w = _csv.DictWriter(f, fieldnames=list(resumen))
+        if nuevo:
+            w.writeheader()
+        w.writerow(resumen)
+    return destino
+
+
+def geometria_live3d(alto, ancho, n_capas):
+    """Capas/altura que caben sin recortar el terreno en terminales bajas."""
+    capas = max(1, min(n_capas, 16, max(4, alto - 18)))
+    altura_max = 10 if alto >= 32 else 6
+    base_y = max(8, alto - 9)
+    cols = max(20, ancho - 8 - 2 * (capas - 1))
+    return {"capas": capas, "altura_max": altura_max,
+            "base_y": base_y, "cols": cols}
+
+
 def dashboard_live_3d(cfg):
     """Apartado live 3D continuo: terreno espectral isométrico en vivo.
 
@@ -3054,11 +3093,14 @@ def dashboard_live_3d(cfg):
     ocupado = liberar_dongle(cfg)
     if ocupado:
         return ocupado
-    estado = {"banda": "433", "filas": [], "error": "", "seguir": True}
+    estado = {"banda": "433", "filas": [], "error": "", "seguir": True,
+              "generacion": 0, "capas_registradas": 0}
 
     def barrer():
         while estado["seguir"]:
-            lo, hi, _ = BANDAS_SDR[estado["banda"]]
+            banda = estado["banda"]
+            generacion = estado["generacion"]
+            lo, hi, _ = BANDAS_SDR[banda]
             destino = "/tmp/panel-live3d.csv"
             cmd = ["rtl_power", "-f",
                    f"{lo/1e6:.0f}M:{hi/1e6:.0f}M:50k", "-g", "40",
@@ -3070,24 +3112,33 @@ def dashboard_live_3d(cfg):
                 estado["error"] = out.splitlines()[-1] if out else "rtl_power falló"
                 time.sleep(2)
                 continue
+            # Barrido de la banda anterior (o tras salir con q): se descarta,
+            # no se pinta ni se registra como si fuera de la banda nueva.
+            if not estado["seguir"] or generacion != estado["generacion"]:
+                continue
             puntos = leer_rtl_power(destino)
             if puntos:
                 estado["filas"] = (estado["filas"] + [puntos])[-16:]
                 estado["error"] = ""
+                if registrar_capa_live3d(cfg, banda, puntos):
+                    estado["capas_registradas"] += 1
 
     def principal(win):
         curses.curs_set(0)
         win.timeout(250)
         threading.Thread(target=barrer, daemon=True).start()
         bandas = list(BANDAS_SDR)
+        pie = {"cuando": 0.0, "frecuencias": [], "dispositivos": {}}
         while True:
             tecla = win.getch()
             if tecla in (ord("q"), ord("Q")):
                 estado["seguir"] = False
+                estado["generacion"] += 1
                 return 0
             if tecla in (ord("b"), ord("B")):
                 i = bandas.index(estado["banda"])
                 estado["banda"] = bandas[(i + 1) % len(bandas)]
+                estado["generacion"] += 1
                 estado["filas"] = []
             alto, ancho = win.getmaxyx()
             win.erase()
@@ -3102,10 +3153,12 @@ def dashboard_live_3d(cfg):
                     win.addstr(2, 1, f"[!] {estado['error']}"[:ancho - 2])
                 filas = estado["filas"]
                 if filas:
+                    geo = geometria_live3d(alto, ancho, len(filas))
+                    filas = filas[-geo["capas"]:]
                     todos = [db for fila in filas for _, db in fila]
                     piso, techo = min(todos), max(todos)
-                    cols = max(20, ancho - 40)
-                    base_y = min(alto - 10, 4 + len(filas) + 10)
+                    cols = geo["cols"]
+                    base_y = geo["base_y"]
                     for prof, fila in enumerate(filas):
                         dbs = [db for _, db in fila]
                         grupo = max(1, len(dbs) // cols)
@@ -3115,7 +3168,8 @@ def dashboard_live_3d(cfg):
                         despl_y = -prof
                         for x, db in enumerate(barras):
                             altura = int(max(0.0, (db - piso)
-                                             / max(1, techo - piso)) * 10)
+                                             / max(1, techo - piso))
+                                         * geo["altura_max"])
                             for nivel in range(altura + 1):
                                 yy = base_y + despl_y - nivel
                                 xx = 2 + despl_x + x
@@ -3136,8 +3190,13 @@ def dashboard_live_3d(cfg):
                                f"{len(filas)} capas de tiempo"[:ancho - 2])
                     win.addstr(base_y + 3, 1,
                                f"IDs en vivo: {ids}"[:ancho - 2])
-                frecuencias = frecuencias_entorno(cfg, limite=3)
-                dispositivos = leer_dispositivos_rtl(cfg)
+                # El pie lee CSV: refrescar cada 5 s, no en cada frame.
+                if time.time() - pie["cuando"] >= 5:
+                    pie["cuando"] = time.time()
+                    pie["frecuencias"] = frecuencias_entorno(cfg, limite=3)
+                    pie["dispositivos"] = leer_dispositivos_rtl(cfg)
+                frecuencias = pie["frecuencias"]
+                dispositivos = pie["dispositivos"]
                 y = alto - 6
                 win.addstr(y, 1, "Entorno registrado:", curses.A_BOLD)
                 for i, e in enumerate(frecuencias):
@@ -3159,6 +3218,107 @@ def dashboard_live_3d(cfg):
             win.refresh()
 
     return curses.wrapper(principal)
+
+
+def servidor_web_3d(cfg, puerto=8770):
+    """Localhost con el visual 3D y listado live del registro continuo.
+
+    http://127.0.0.1:8770/ — terreno 3D (canvas) desde
+    capturas/live3d-registro.csv + frecuencias + dispositivos,
+    refresco cada 2 s. Ctrl+C para detener.
+    """
+    import csv as _csv
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def datos():
+        capas = []
+        ruta = os.path.join(cfg["carpeta_capturas"], "live3d-registro.csv")
+        if os.path.exists(ruta):
+            try:
+                with open(ruta, newline="", encoding="utf-8") as f:
+                    capas = list(_csv.DictReader(f))[-120:]
+            except OSError:
+                capas = []
+        return {
+            "capas": capas,
+            "frecuencias": frecuencias_entorno(cfg, limite=20),
+            "dispositivos": list(leer_dispositivos_rtl(cfg).values()),
+        }
+
+    pagina = """<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+<title>Live 3D · registro continuo</title><style>
+body{background:#0b1020;color:#e8ecf8;font-family:system-ui;margin:20px}
+canvas{background:linear-gradient(#16204a,#0b1020);border:1px solid #334;
+border-radius:12px;width:100%}
+table{border-collapse:collapse}td,th{padding:3px 10px;border-bottom:1px solid #334}
+.columnas{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+</style></head><body>
+<h1>Live 3D · registro continuo del entorno</h1>
+<canvas id="c" width="1100" height="420"></canvas>
+<div class="columnas"><div><h2>Capas registradas (live)</h2>
+<table id="capas"><tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th></tr></table></div>
+<div><h2>Frecuencias del entorno</h2><table id="freq">
+<tr><th>MHz</th><th>dB</th><th>servicio</th></tr></table>
+<h2>Dispositivos RTL</h2><ul id="disp"></ul></div></div>
+<script>
+async function refrescar(){
+  const d = await (await fetch('/api/datos')).json();
+  const ctx = document.getElementById('c').getContext('2d');
+  const W=1100,H=420; ctx.clearRect(0,0,W,H);
+  const capas=d.capas.slice(-40);
+  capas.forEach((capa,i)=>{
+    const x=60+i*24, prof=i*6;
+    const altura=Math.max(4,Math.min(300,(parseFloat(capa.pico_db)||0)*4));
+    ctx.fillStyle=`hsl(${220-i*4},90%,${35+i}%)`;
+    ctx.fillRect(x,H-40-prof-altura,16,altura);
+    ctx.fillStyle='#e8ecf8';ctx.font='10px system-ui';
+    if(i%4===0)ctx.fillText(capa.pico_freq_mhz,x-8,H-24-prof);
+  });
+  ctx.fillStyle='#9fb4ff';ctx.font='13px system-ui';
+  ctx.fillText('profundidad = tiempo · altura = potencia · etiqueta = pico MHz',60,24);
+  document.getElementById('capas').innerHTML=
+    '<tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th></tr>'+
+    d.capas.slice(-15).reverse().map(c=>`<tr><td>${(c.fecha_hora||'').slice(11,19)}</td><td>${c.banda}</td><td>${c.pico_freq_mhz}</td><td>${c.pico_db}</td></tr>`).join('');
+  document.getElementById('freq').innerHTML=
+    '<tr><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
+    d.frecuencias.map(f=>`<tr><td>${f.freq_mhz.toFixed(2)}</td><td>${f.pico_db.toFixed(1)}</td><td>${f.servicio}</td></tr>`).join('');
+  document.getElementById('disp').innerHTML=
+    d.dispositivos.map(x=>`<li>${x.modelo} #${x.id} x${x.veces}</li>`).join('')||'<li>sin dispositivos</li>';
+}
+refrescar(); setInterval(refrescar,2000);
+</script></body></html>"""
+
+    class Manejador(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/datos":
+                cuerpo = _json.dumps(datos()).encode()
+                tipo = "application/json"
+            elif self.path in ("/", "/index.html"):
+                cuerpo = pagina.encode()
+                tipo = "text/html; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", tipo)
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+
+        def log_message(self, *args):
+            pass
+
+    servidor = ThreadingHTTPServer(("127.0.0.1", puerto), Manejador)
+    print(f"Visual 3D en http://127.0.0.1:{puerto}/  (Ctrl+C para detener)")
+    print("Deja el live 3D (menú 43) corriendo en otra terminal para "
+          "alimentar el registro continuo.")
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        servidor.shutdown()
+    return 0
 
 
 # ---------------------------------------------------------------- menú ASCII
@@ -3193,6 +3353,7 @@ def menu(cfg):
             " 41. Mapa de señales del entorno",
             " 42. Gemelo digital RF (línea base + anomalías)",
             " 43. Live 3D continuo (terreno espectral)",
+            " 44. Localhost visual 3D + listado live (127.0.0.1:8770)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3305,6 +3466,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "44":
+                servidor_web_3d(cfg)
             elif op == "43":
                 dashboard_live_3d(cfg)
             elif op == "42":
@@ -3532,6 +3695,19 @@ def probar():
           and isinstance(ocupacion_servicios(cfg), str)
           and isinstance(mapa_adsb(cfg), str)
           and len(VISUALES_RTL) == 7)
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _tmp:
+        _cfg3d = dict(cfg, carpeta_capturas=_tmp)
+        _pts = [(433e6, -20.0), (433.92e6, 35.0), (434e6, -10.0)]
+        _ruta = registrar_capa_live3d(_cfg3d, "433", _pts)
+        _res = resumen_capa_live3d("433", _pts)
+        _geo = geometria_live3d(24, 100, 16)
+        check("live3d: registra capa y geometría cabe en 24 filas",
+              _ruta is not None and os.path.exists(_ruta)
+              and _res["pico_freq_mhz"] == 433.92
+              and _geo["capas"] <= 6
+              and _geo["base_y"] - (_geo["capas"] - 1)
+              - _geo["altura_max"] >= 2)
     check("registro: NFC y dispositivos degradan sin datos",
           isinstance(mostrar_registro_nfc(cfg), str)
           and isinstance(mostrar_dispositivos_rtl(cfg), str))
@@ -3565,6 +3741,8 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "web3d":
+            return servidor_web_3d(cfg)
         if cmd == "live3d":
             return dashboard_live_3d(cfg)
         if cmd == "gemelo":
