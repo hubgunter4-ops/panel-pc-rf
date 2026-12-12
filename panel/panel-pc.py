@@ -1945,6 +1945,11 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("v"), ord("V")):
+                curses.endwin()
+                print(modo_visuales_rtl(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
             elif tecla in (ord("s"), ord("S")):
                 curses.endwin()
                 print(modo_sintonizador(cfg))
@@ -2306,6 +2311,337 @@ def modo_sintonizador(cfg, log=print):
     return f"sintonizado {freq:.2f} MHz ({servicio_rf(freq)})"
 
 
+# ------------------------------------------------------- visuales RTL
+
+def color_potencia(db, lo, hi):
+    """ANSI 256: azul (frío) -> cian -> verde -> amarillo -> rojo."""
+    if hi <= lo:
+        hi = lo + 1
+    t = max(0.0, min(1.0, (db - lo) / (hi - lo)))
+    escala = [17, 21, 27, 33, 39, 45, 51, 50, 49, 48, 47, 46,
+              82, 118, 154, 190, 226, 220, 214, 208, 202, 196]
+    return escala[int(t * (len(escala) - 1))]
+
+
+def cascada_color(cfg, banda="fm", log=print):
+    """1. Cascada en color con max-hold (Ctrl+C para salir)."""
+    if banda not in BANDAS_SDR:
+        return f"banda desconocida: {banda} (usa {', '.join(BANDAS_SDR)})"
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    lo, hi, titulo = BANDAS_SDR[banda]
+    print(f"CASCADA {titulo} ({lo/1e6:.0f}-{hi/1e6:.0f} MHz) · Ctrl+C salir")
+    max_hold = None
+    try:
+        while True:
+            destino = "/tmp/panel-cascada.csv"
+            cmd = ["rtl_power", "-f",
+                   f"{lo/1e6:.0f}M:{hi/1e6:.0f}M:100k", "-g", "40",
+                   "-i", "1", "-1", destino]
+            if cfg.get("ppm") is not None:
+                cmd[1:1] = ["-p", str(cfg["ppm"])]
+            codigo, _ = correr(cmd, timeout=60)
+            if codigo != 0 or not os.path.exists(destino):
+                return "rtl_power falló"
+            puntos = leer_rtl_power(destino)
+            if not puntos:
+                continue
+            dbs = [db for _, db in puntos]
+            if max_hold is None or len(max_hold) != len(dbs):
+                max_hold = list(dbs)
+            max_hold = [max(a, b) for a, b in zip(max_hold, dbs)]
+            piso, techo = min(dbs), max(max_hold)
+            fila = "".join(
+                f"\033[48;5;{color_potencia(db, piso, techo)}m "
+                for db in dbs) + "\033[0m"
+            marca = "".join("^" if db >= mh - 0.5 else " "
+                            for db, mh in zip(dbs, max_hold))
+            print(fila)
+            print(marca + f"  pico {techo:.0f} dB")
+    except KeyboardInterrupt:
+        return "cascada detenida"
+
+
+def _filas_registro(cfg):
+    import csv as _csv
+    for ruta in (os.path.join(BASE, "registro-entorno-rf.csv"),
+                 os.path.join(cfg["carpeta_capturas"],
+                              "registro-entorno-rf.csv")):
+        if os.path.exists(ruta):
+            try:
+                with open(ruta, newline="", encoding="utf-8") as f:
+                    filas = list(_csv.DictReader(f))
+                if filas:
+                    return filas
+            except OSError:
+                pass
+    return []
+
+
+def mapa_calor_banda_hora(cfg):
+    """2. Mapa de calor: bandas x horas desde el registro RF."""
+    filas = _filas_registro(cfg)
+    if not filas:
+        return "Sin registro RF: corre el registro del entorno primero."
+    bandas = [(88, 108, "FM"), (118, 137, "Aviación"),
+              (430, 440, "433"), (470, 608, "TV UHF"),
+              (698, 806, "LTE700"), (824, 960, "GSM"),
+              (902, 928, "915"), (1087, 1093, "ADS-B")]
+    rejilla = {nombre: [[] for _ in range(24)] for _, _, nombre in bandas}
+    for fila in filas:
+        try:
+            freq = float(fila.get("pico_freq_mhz") or fila["freq_mhz"])
+            pico = float(fila["pico_db"])
+            hora = int(fila["fecha_hora"][11:13])
+        except (KeyError, TypeError, ValueError):
+            continue
+        for lo, hi, nombre in bandas:
+            if lo <= freq < hi:
+                rejilla[nombre][hora].append(pico)
+    lineas = ["     " + "".join(f"{h:>3}" for h in range(24))]
+    for _, _, nombre in bandas:
+        celdas = []
+        for hora in range(24):
+            valores = rejilla[nombre][hora]
+            if not valores:
+                celdas.append("  .")
+            else:
+                media = sum(valores) / len(valores)
+                celdas.append(
+                    f"\033[48;5;{color_potencia(media, 0, 60)}m  \033[0m ")
+        lineas.append(f"{nombre:>6} " + "".join(celdas))
+    return caja("MAPA DE CALOR BANDA x HORA (potencia media)",
+                lineas, ancho=86)
+
+
+def constelacion_iq(cfg, freq_mhz, log=print):
+    """3. Constelación IQ: nube I/Q de una captura corta."""
+    if not shutil.which("rtl_sdr"):
+        return "rtl_sdr no está instalado (paquete rtl-sdr)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    destino = "/tmp/panel-constelacion.cu8"
+    cmd = ["timeout", "2", "rtl_sdr", "-f", f"{freq_mhz}M",
+           "-s", "1.024M", "-g", "40", destino]
+    if cfg.get("ppm") is not None:
+        cmd[2:2] = ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    correr(cmd, timeout=15)
+    if not os.path.exists(destino):
+        return "sin captura IQ"
+    with open(destino, "rb") as f:
+        datos = f.read(200000)
+    ancho, alto = 61, 25
+    rejilla = [[" "] * ancho for _ in range(alto)]
+    for i in range(0, len(datos) - 1, 20):
+        x = (datos[i] - 127.5) / 127.5
+        y = (datos[i + 1] - 127.5) / 127.5
+        cx = int((x + 1) / 2 * (ancho - 1))
+        cy = int((1 - (y + 1) / 2) * (alto - 1))
+        if 0 <= cx < ancho and 0 <= cy < alto:
+            rejilla[cy][cx] = "·" if rejilla[cy][cx] == " " else "•"
+    rejilla[alto // 2] = ["-" if c == " " else c for c in rejilla[alto // 2]]
+    for fila in rejilla:
+        fila[ancho // 2] = "|" if fila[ancho // 2] == " " else fila[ancho // 2]
+    return caja(f"CONSTELACIÓN IQ · {freq_mhz:.2f} MHz "
+                f"({servicio_rf(freq_mhz)})",
+                ["".join(f) for f in rejilla], ancho=ancho + 4)
+
+
+def radar_frecuencias(cfg):
+    """4. Radar: frecuencias recibidas en círculo log 24-1766 MHz."""
+    import math
+    frecuencias = frecuencias_entorno(cfg, limite=40)
+    if not frecuencias:
+        return "Sin registro RF: corre el registro del entorno primero."
+    ancho, alto = 61, 25
+    rejilla = [[" "] * ancho for _ in range(alto)]
+    for fila in rejilla:
+        fila[ancho // 2] = "|"
+    rejilla[alto // 2] = ["-"] * ancho
+    rejilla[alto // 2][ancho // 2] = "+"
+    lo, hi = math.log10(24), math.log10(1766)
+    for e in frecuencias:
+        angulo = (math.log10(max(24, e["freq_mhz"])) - lo) / (hi - lo) \
+            * 2 * math.pi - math.pi / 2
+        radio = 0.35 + 0.6 * max(0.0, min(1.0, e["pico_db"] / 60))
+        cx = int(ancho // 2 + math.cos(angulo) * radio * (ancho // 2 - 1))
+        cy = int(alto // 2 + math.sin(angulo) * radio * (alto // 2 - 1))
+        if 0 <= cx < ancho and 0 <= cy < alto:
+            rejilla[cy][cx] = "•" if e["pico_db"] >= 40 else "·"
+    leyenda = [f"{e['freq_mhz']:.2f} MHz {e['pico_db']:.0f} dB "
+               f"{e['servicio']}" for e in frecuencias[:5]]
+    return caja("RADAR DE FRECUENCIAS (ángulo=frecuencia, radio=potencia)",
+                ["".join(f) for f in rejilla] + [""] + leyenda,
+                ancho=ancho + 4)
+
+
+def ocupacion_servicios(cfg):
+    """5. Barras de ocupación por servicio desde el registro RF."""
+    filas = _filas_registro(cfg)
+    if not filas:
+        return "Sin registro RF: corre el registro del entorno primero."
+    picos = []
+    for fila in filas:
+        try:
+            picos.append(float(fila["pico_db"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if not picos:
+        return "Registro sin datos de potencia."
+    picos.sort()
+    umbral = picos[len(picos) // 2] + 10
+    total, activos = {}, {}
+    for fila in filas:
+        try:
+            freq = float(fila.get("pico_freq_mhz") or fila["freq_mhz"])
+            pico = float(fila["pico_db"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        servicio = servicio_rf(freq)
+        total[servicio] = total.get(servicio, 0) + 1
+        if pico >= umbral:
+            activos[servicio] = activos.get(servicio, 0) + 1
+    lineas = []
+    for servicio in sorted(total, key=lambda s: -activos.get(s, 0)):
+        pct = 100 * activos.get(servicio, 0) / total[servicio]
+        lineas.append(f"{servicio:<28} {barra(pct, 100, 24)} {pct:5.1f}% "
+                      f"({activos.get(servicio, 0)}/{total[servicio]})")
+    return caja("OCUPACIÓN POR SERVICIO", lineas)
+
+
+def smeter_en_vivo(cfg, freq_mhz, log=print):
+    """6. S-meter grande en vivo para orientar la antena (Ctrl+C salir)."""
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    print(f"S-METER {freq_mhz:.2f} MHz ({servicio_rf(freq_mhz)}) · "
+          "mueve la antena buscando el máximo · Ctrl+C salir")
+    mejor = -999
+    try:
+        while True:
+            destino = "/tmp/panel-smeter.csv"
+            cmd = ["rtl_power", "-f",
+                   f"{freq_mhz-0.1:.2f}M:{freq_mhz+0.1:.2f}M:10k",
+                   "-g", "40", "-i", "1", "-1", destino]
+            if cfg.get("ppm") is not None:
+                cmd[1:1] = ["-p", str(cfg["ppm"])]
+            codigo, _ = correr(cmd, timeout=30)
+            if codigo != 0 or not os.path.exists(destino):
+                return "rtl_power falló"
+            puntos = leer_rtl_power(destino)
+            if not puntos:
+                continue
+            pico = max(db for _, db in puntos)
+            mejor = max(mejor, pico)
+            nivel = max(0.0, min(1.0, (pico + 20) / 80))
+            color = color_potencia(pico, -20, 60)
+            print(f"\r\033[48;5;{color}m{'█' * int(nivel * 50):<50}\033[0m "
+                  f"{pico:6.1f} dB  máx {mejor:.1f}", end="", flush=True)
+    except KeyboardInterrupt:
+        print()
+        return f"S-meter detenido; máximo {mejor:.1f} dB en {freq_mhz} MHz"
+
+
+def mapa_adsb(cfg, segundos=30):
+    """7. Mapa ASCII de aviones ADS-B (dump1090 aircraft.json)."""
+    import glob as _glob
+    import json as _json
+    rutas = _glob.glob("/run/dump1090*/aircraft.json") + \
+        _glob.glob("/tmp/dump1090*/aircraft.json")
+    aviones = []
+    for ruta in rutas:
+        try:
+            with open(ruta, encoding="utf-8") as f:
+                aviones = _json.load(f).get("aircraft", [])
+            if aviones:
+                break
+        except (OSError, ValueError):
+            continue
+    if not aviones:
+        return ("Sin datos ADS-B: arranca dump1090 (opción 19) y vuelve; "
+                "el mapa lee su aircraft.json.")
+    con_pos = [a for a in aviones if a.get("lat") and a.get("lon")]
+    if not con_pos:
+        return f"{len(aviones)} aviones sin posición todavía."
+    lat0 = sum(a["lat"] for a in con_pos) / len(con_pos)
+    lon0 = sum(a["lon"] for a in con_pos) / len(con_pos)
+    ancho, alto = 61, 21
+    rejilla = [[" "] * ancho for _ in range(alto)]
+    rejilla[alto // 2][ancho // 2] = "+"
+    for a in con_pos:
+        cx = int(ancho // 2 + (a["lon"] - lon0) * 20)
+        cy = int(alto // 2 - (a["lat"] - lat0) * 20)
+        if 0 <= cx < ancho and 0 <= cy < alto:
+            rejilla[cy][cx] = "✈"
+    lista = [f"{a.get('flight', a.get('hex', '?')).strip():<10} "
+             f"{a.get('alt_baro', '?')} ft  {a.get('gs', '?')} kt"
+             for a in con_pos[:8]]
+    return caja(f"MAPA ADS-B ({len(con_pos)} aviones con posición)",
+                ["".join(f) for f in rejilla] + [""] + lista,
+                ancho=ancho + 4)
+
+
+VISUALES_RTL = {
+    "cascada": "Cascada en color con max-hold",
+    "calor": "Mapa de calor banda x hora",
+    "constelacion": "Constelación IQ del sintonizador",
+    "radar": "Radar de frecuencias recibidas",
+    "ocupacion": "Barras de ocupación por servicio",
+    "smeter": "S-meter en vivo (orientar antena)",
+    "adsb": "Mapa ASCII de aviones ADS-B",
+}
+
+
+def modo_visuales_rtl(cfg, log=print):
+    print(caja("VISUALES RTL", [f"{i}. {nombre} — {desc}"
+                                for i, (nombre, desc)
+                                in enumerate(VISUALES_RTL.items(), 1)]))
+    eleccion = input("Visual (número o nombre): ").strip().lower()
+    nombres = list(VISUALES_RTL)
+    if eleccion.isdigit() and 1 <= int(eleccion) <= len(nombres):
+        eleccion = nombres[int(eleccion) - 1]
+    return ejecutar_visual(cfg, eleccion, log=log)
+
+
+def ejecutar_visual(cfg, nombre, freq_mhz=None, log=print):
+    if nombre == "cascada":
+        banda = input(f"Banda {list(BANDAS_SDR)} [fm]: ").strip().lower() \
+            if freq_mhz is None else "fm"
+        return cascada_color(cfg, banda or "fm", log)
+    if nombre == "calor":
+        return mapa_calor_banda_hora(cfg)
+    if nombre == "radar":
+        return radar_frecuencias(cfg)
+    if nombre == "ocupacion":
+        return ocupacion_servicios(cfg)
+    if nombre == "adsb":
+        return mapa_adsb(cfg)
+    if nombre in ("constelacion", "smeter"):
+        if freq_mhz is None:
+            frecuencias = frecuencias_entorno(cfg, limite=10)
+            for i, e in enumerate(frecuencias, 1):
+                print(f"  {i}. {e['freq_mhz']:.2f} MHz  {e['servicio']}")
+            eleccion = input("Número o frecuencia MHz: ").strip()
+            if eleccion.isdigit() and 1 <= int(eleccion) <= len(frecuencias):
+                freq_mhz = frecuencias[int(eleccion) - 1]["freq_mhz"]
+            else:
+                try:
+                    freq_mhz = float(eleccion.replace(",", "."))
+                except ValueError:
+                    return f"frecuencia no válida: {eleccion!r}"
+        if nombre == "constelacion":
+            return constelacion_iq(cfg, freq_mhz, log)
+        return smeter_en_vivo(cfg, freq_mhz, log)
+    return f"visual desconocida: {nombre} (usa {', '.join(VISUALES_RTL)})"
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2332,6 +2668,7 @@ def menu(cfg):
             " 34. Frecuencias del entorno (listado RF)",
             " 35. Modo calibración RTL (PPM multi-emisora)",
             " 36. Sintonizador por frecuencia recibida",
+            " 37. Visuales RTL (cascada, calor, radar, IQ…)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2444,6 +2781,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "37":
+                print(modo_visuales_rtl(cfg, log))
             elif op == "36":
                 print(modo_sintonizador(cfg, log))
             elif op == "35":
@@ -2650,6 +2989,13 @@ def probar():
           and accion_sugerida(433.92) == "433"
           and accion_sugerida(1090) == "adsb"
           and accion_sugerida(915.2) == "espectro")
+    check("visuales: color y degradación sin registro",
+          color_potencia(-20, -20, 60) < color_potencia(60, -20, 60)
+          and isinstance(mapa_calor_banda_hora(cfg), str)
+          and isinstance(radar_frecuencias(cfg), str)
+          and isinstance(ocupacion_servicios(cfg), str)
+          and isinstance(mapa_adsb(cfg), str)
+          and len(VISUALES_RTL) == 7)
     # liberar_dongle: el rtl_tcp propio se detiene; el ajeno solo avisa
     cfg_libre = dict(cfg, rtl_tcp_puerto=0)
     _RTL_TCP_PROCESO[0] = subprocess.Popen(["sleep", "30"])
@@ -2680,6 +3026,18 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "visual":
+            if len(argv) > 2:
+                freq = None
+                if len(argv) > 3:
+                    try:
+                        freq = float(argv[3].replace(",", "."))
+                    except ValueError:
+                        freq = None
+                print(ejecutar_visual(cfg, argv[2].lower(), freq_mhz=freq))
+            else:
+                print(modo_visuales_rtl(cfg))
+            return 0
         if cmd == "sintonizar":
             if len(argv) > 2:
                 try:
