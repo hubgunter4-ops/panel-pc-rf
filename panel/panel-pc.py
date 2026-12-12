@@ -57,6 +57,8 @@ CONFIG_DEFECTO = {
     "carpeta_kit_termux": "",          # carpeta del kit RTL (sincronizar)
     "notificaciones": {"telegram_token": None, "telegram_chat": None,
                        "ntfy_tema": None},
+    "timeout_paso": 300,  # segundos por paso en perfiles (0 = sin límite);
+                          # cada paso puede traer su propio "timeout"
     "programados": [],  # [{"perfil": "vigilancia", "cada_minutos": 60},
                         #  {"perfil": "entorno_rf", "hora": "23:00"}]
     "perfiles": {
@@ -162,11 +164,24 @@ def guardar_config(cfg):
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+_DEADLINE_PASO = [None]  # límite del paso en curso (dashboard de ejecución)
+
+
 def correr(cmd, timeout=15):
+    # El timeout del paso (dashboard) manda sobre el de cada comando.
+    if _DEADLINE_PASO[0] is not None:
+        restante = _DEADLINE_PASO[0] - time.time()
+        if restante <= 0:
+            return -2, "timeout del paso alcanzado"
+        timeout = min(timeout, max(1, int(restante)))
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout + p.stderr).strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:
+        if _DEADLINE_PASO[0] is not None and time.time() >= _DEADLINE_PASO[0]:
+            return -2, "timeout del paso alcanzado"
+        return -1, f"timeout de {timeout}s"
+    except OSError as e:
         return -1, str(e)
 
 
@@ -642,11 +657,48 @@ def dibujar_espectro(puntos, titulo, columnas=60, filas=10):
           + f"{cols[-1][0]/1e6:.1f} MHz")
 
 
+_RTL_TCP_PROCESO = [None]
+
+
+def asegurar_rtl_tcp(cfg, log):
+    """Si rtl_tcp no responde, lo arranca solo (connection refused)."""
+    host, puerto = cfg["rtl_tcp_host"], cfg["rtl_tcp_puerto"]
+    try:
+        with socket.create_connection((host, puerto), timeout=1):
+            return True
+    except OSError:
+        pass
+    if not shutil.which("rtl_tcp"):
+        log("[!] rtl_tcp no está instalado (opción instalar)")
+        return False
+    log(f"rtl_tcp no respondía; lo arranco: rtl_tcp -a {host} -p {puerto}")
+    try:
+        _RTL_TCP_PROCESO[0] = subprocess.Popen(
+            ["rtl_tcp", "-a", host, "-p", str(puerto)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log(f"[!] no pude arrancar rtl_tcp: {e}")
+        return False
+    for _ in range(20):
+        time.sleep(0.25)
+        try:
+            with socket.create_connection((host, puerto), timeout=1):
+                return True
+        except OSError:
+            continue
+    log("[!] rtl_tcp arrancó pero no responde; revisa que el dongle "
+        "esté conectado y libre (ningún rtl_power/dump1090 usándolo)")
+    return False
+
+
 def paso_sdr_externo(cfg, paso, log, script, args):
     ruta = os.path.join(BASE, script)
     if not os.path.exists(ruta):
         return (f"{script} no está junto al panel; copia el kit RTL "
                 f"a esta carpeta o usa el espectro integrado")
+    if not asegurar_rtl_tcp(cfg, log):
+        return ("sin rtl_tcp: arráncalo con "
+                f"rtl_tcp -a {cfg['rtl_tcp_host']} -p {cfg['rtl_tcp_puerto']}")
     cmd = [sys.executable, ruta] + args
     log(f"$ {' '.join(cmd)}")
     codigo, out = correr(cmd, timeout=900)
@@ -1229,7 +1281,96 @@ PASOS.update({
 
 # ---------------------------------------------------------------- perfiles
 
-def ejecutar_perfil(cfg, nombre, confirmar=True):
+def seleccionar_pasos(pasos, solo):
+    """solo=None -> todos; solo=int (1..n) o tipo -> solo ese paso."""
+    if solo is None:
+        return list(enumerate(pasos, 1))
+    if isinstance(solo, int) or str(solo).isdigit():
+        i = int(solo)
+        return [(i, pasos[i - 1])] if 1 <= i <= len(pasos) else []
+    return [(i, p) for i, p in enumerate(pasos, 1)
+            if p.get("tipo") == solo][:1]
+
+
+def timeout_de_paso(cfg, paso, timeout):
+    """Prioridad: argumento > paso['timeout'] > cfg['timeout_paso']."""
+    if timeout is not None:
+        return timeout
+    if paso.get("timeout") is not None:
+        return paso["timeout"]
+    return cfg.get("timeout_paso", 300)
+
+
+class DashboardEjecucion:
+    """Estado vivo de una ejecución: un dashboard propio por corrida."""
+
+    def __init__(self, nombre, seleccion):
+        self.nombre = nombre
+        self.inicio = time.time()
+        self.pasos = [{"indice": i, "tipo": p.get("tipo", "?"),
+                       "estado": "pendiente", "resultado": "",
+                       "inicio": None, "fin": None, "timeout": None}
+                      for i, p in seleccion]
+        self.actual = None
+        self.lineas = []
+        self.abortar = False
+
+    def log(self, msg):
+        self.lineas.append(msg)
+        del self.lineas[:-8]
+
+    def foto(self):
+        ahora = time.time()
+        return {"perfil": self.nombre,
+                "transcurrido": ahora - self.inicio,
+                "pasos": [dict(p, transcurrido=(
+                    (p["fin"] or ahora) - p["inicio"] if p["inicio"] else 0))
+                          for p in self.pasos],
+                "lineas": list(self.lineas)}
+
+
+def _correr_pasos(cfg, dash, seleccion, timeout, log):
+    """Ejecuta los pasos seleccionados actualizando el dashboard."""
+    resultados = []
+    for entrada, (i, paso) in zip(dash.pasos, seleccion):
+        if dash.abortar:
+            entrada["estado"] = "omitido"
+            continue
+        tipo = paso.get("tipo", "?")
+        limite = timeout_de_paso(cfg, paso, timeout)
+        entrada.update(estado="corriendo", inicio=time.time(),
+                       timeout=limite or None)
+        dash.actual = entrada
+        _DEADLINE_PASO[0] = (time.time() + limite) if limite else None
+        funcion = PASOS.get(tipo)
+        try:
+            if funcion is None:
+                resultado = f"tipo de paso desconocido: {tipo}"
+            else:
+                resultado = funcion(cfg, paso, log)
+        except KeyboardInterrupt:
+            resultado = "interrumpido por el usuario"
+            dash.abortar = True
+        except Exception as e:
+            resultado = f"error: {e}"
+        finally:
+            _DEADLINE_PASO[0] = None
+        entrada.update(fin=time.time(), resultado=str(resultado),
+                       estado=("timeout" if "timeout del paso" in str(resultado)
+                               else "ok"))
+        resultados.append((tipo, resultado))
+    dash.actual = None
+    return resultados
+
+
+def ejecutar_perfil(cfg, nombre, confirmar=True, solo=None, timeout=None,
+                    en_vivo=None):
+    """Ejecuta un perfil con su dashboard propio.
+
+    solo: None = todas las opciones; número o tipo = solo esa.
+    timeout: segundos por paso (0 = sin límite); None = config/paso.
+    en_vivo: callable(foto) opcional para pintar el dashboard (TUI).
+    """
     perfiles = cfg["perfiles"]
     if nombre not in perfiles:
         print(f"[!] Perfil desconocido: {nombre}. "
@@ -1237,10 +1378,21 @@ def ejecutar_perfil(cfg, nombre, confirmar=True):
         return 1
     perfil = perfiles[nombre]
     pasos = perfil.get("pasos", [])
-    print(caja(f"PERFIL: {nombre}",
-               [perfil.get("descripcion", ""), ""]
-               + [f"{i+1}. {p['tipo']}  { {k: v for k, v in p.items() if k != 'tipo'} }"
-                  for i, p in enumerate(pasos)]))
+    seleccion = seleccionar_pasos(pasos, solo)
+    if not seleccion:
+        print(f"[!] Paso no válido: {solo!r}. Hay {len(pasos)} pasos: "
+              + ", ".join(f"{i}.{p.get('tipo')}"
+                          for i, p in enumerate(pasos, 1)))
+        return 1
+    limite_txt = timeout if timeout is not None else cfg.get("timeout_paso", 300)
+    print(caja(f"PERFIL: {nombre}", [
+        perfil.get("descripcion", ""),
+        f"Ejecución: {'solo el paso ' + str(seleccion[0][0]) if solo else 'todas las opciones'}"
+        f" · timeout por paso: {limite_txt or 'sin límite'}"
+        + ("s" if limite_txt else ""),
+        "",
+    ] + [f"{i}. {p['tipo']}  { {k: v for k, v in p.items() if k != 'tipo'} }"
+         for i, p in seleccion]))
     if confirmar:
         r = input("¿Ejecutar esta cadena automáticamente? [s/N] ").strip().lower()
         if r not in ("s", "si", "sí", "y"):
@@ -1250,39 +1402,147 @@ def ejecutar_perfil(cfg, nombre, confirmar=True):
     log_path = os.path.join(
         cfg["carpeta_capturas"],
         f"perfil-{nombre}-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
+    dash = DashboardEjecucion(nombre, seleccion)
     lineas_log = []
 
     def log(msg):
-        print("   " + msg)
         lineas_log.append(msg)
-
-    inicio = time.time()
-    resultados = []
-    for i, paso in enumerate(pasos, 1):
-        tipo = paso.get("tipo", "?")
-        print(f"\n[{i}/{len(pasos)}] {tipo}  {barra(i - 1, len(pasos))}")
-        funcion = PASOS.get(tipo)
-        if funcion is None:
-            resultado = f"tipo de paso desconocido: {tipo}"
+        dash.log(msg)
+        if en_vivo:
+            en_vivo(dash.foto())
         else:
-            try:
-                resultado = funcion(cfg, paso, log)
-            except KeyboardInterrupt:
-                resultado = "interrumpido por el usuario"
-                resultados.append((tipo, resultado))
-                break
-            except Exception as e:
-                resultado = f"error: {e}"
-        print(f"   -> {resultado}")
-        lineas_log.append(f"[{tipo}] {resultado}")
-        resultados.append((tipo, resultado))
+            print("   " + msg)
+
+    if en_vivo:
+        en_vivo(dash.foto())
+    inicio = time.time()
+    resultados = _correr_pasos(cfg, dash, seleccion, timeout, log)
     duracion = time.time() - inicio
+    for entrada in dash.pasos:
+        lineas_log.append(f"[{entrada['tipo']}] {entrada['resultado']}")
     with open(log_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lineas_log))
     print(caja(f"RESUMEN {nombre} ({duracion:.0f}s)",
-               [f"{t}: {r}" for t, r in resultados]
+               [f"{p['indice']}. {p['tipo']} [{p['estado']}]: {p['resultado']}"
+                for p in dash.pasos]
                + ["", f"Registro completo: {log_path}"]))
     return 0
+
+
+def dashboard_en_vivo(win, cfg, nombre, solo=None, timeout=None):
+    """Dashboard de ejecución integrado en el panel en vivo (curses).
+
+    Corre los pasos en un hilo y pinta su estado en la misma pantalla.
+    Teclas: q abortar · s saltar paso actual · +/- timeout ±30 s.
+    """
+    import curses
+    import threading
+    perfil = cfg["perfiles"][nombre]
+    seleccion = seleccionar_pasos(perfil.get("pasos", []), solo)
+    dash = DashboardEjecucion(nombre, seleccion)
+    lineas_log = []
+
+    def log(msg):
+        lineas_log.append(msg)
+        dash.log(msg)
+
+    hilo = threading.Thread(
+        target=_correr_pasos, args=(cfg, dash, seleccion, timeout, log),
+        daemon=True)
+    hilo.start()
+    win.timeout(200)
+    simbolos = {"pendiente": "·", "corriendo": "▶", "ok": "✓",
+                "timeout": "⏱", "omitido": "—"}
+    while hilo.is_alive():
+        tecla = win.getch()
+        if tecla in (ord("q"), ord("Q")):
+            dash.abortar = True
+            _DEADLINE_PASO[0] = time.time()
+        elif tecla in (ord("s"), ord("S")):
+            _DEADLINE_PASO[0] = time.time()
+        elif tecla in (ord("+"), ord("-")) and _DEADLINE_PASO[0]:
+            _DEADLINE_PASO[0] += 30 if tecla == ord("+") else -30
+        foto = dash.foto()
+        alto, ancho = win.getmaxyx()
+        win.erase()
+        try:
+            win.addstr(0, 1, f"DASHBOARD · {nombre} · "
+                             f"{foto['transcurrido']:.0f}s"
+                             f"   q abortar · s saltar · +/- timeout",
+                       curses.A_BOLD)
+            y = 2
+            for p in foto["pasos"]:
+                restante = ""
+                if p["estado"] == "corriendo" and p["timeout"]:
+                    restante = f" · quedan {max(0, p['timeout'] - p['transcurrido']):.0f}s"
+                win.addstr(y, 1, f"{simbolos.get(p['estado'], '?')} "
+                                 f"{p['indice']}. {p['tipo']:<24} "
+                                 f"{p['estado']:<10} {p['transcurrido']:.0f}s"
+                                 f"{restante}"[:ancho - 2])
+                y += 1
+                if p["resultado"]:
+                    win.addstr(y, 5, f"-> {p['resultado']}"[:ancho - 6])
+                    y += 1
+            y += 1
+            for linea in foto["lineas"][-6:]:
+                if y < alto - 1:
+                    win.addstr(y, 1, linea[:ancho - 2])
+                    y += 1
+        except curses.error:
+            pass
+        win.refresh()
+    win.timeout(-1)
+    return dash
+
+
+def selector_ejecucion_tui(win, cfg, nombre):
+    """Selector en el panel en vivo: todas o solo una + timeout.
+
+    Devuelve (solo, timeout) o None si se cancela.
+    Teclas: a = todas · 1-9 = solo ese paso · t = timeout · q cancelar.
+    """
+    import curses
+    perfil = cfg["perfiles"][nombre]
+    pasos = perfil.get("pasos", [])
+    timeout = cfg.get("timeout_paso", 300)
+    win.timeout(-1)
+    while True:
+        alto, ancho = win.getmaxyx()
+        win.erase()
+        try:
+            win.addstr(0, 1, f"EJECUTAR · {nombre}", curses.A_BOLD)
+            win.addstr(1, 1, perfil.get("descripcion", "")[:ancho - 2])
+            win.addstr(3, 1, f"Timeout por paso: {timeout or 'sin límite'}"
+                             + ("s" if timeout else "")
+                             + "   (t para cambiar, 0 = sin límite)")
+            y = 5
+            for i, p in enumerate(pasos, 1):
+                win.addstr(y, 1, f"  {i}. {p.get('tipo')}"[:ancho - 2])
+                y += 1
+            win.addstr(y + 1, 1, "a = ejecutar todas · número = solo esa "
+                                 "opción · t timeout · q cancelar")
+        except curses.error:
+            pass
+        win.refresh()
+        tecla = win.getch()
+        if tecla in (ord("q"), ord("Q")):
+            return None
+        if tecla in (ord("a"), ord("A")):
+            return (None, timeout)
+        if ord("1") <= tecla <= ord("9"):
+            solo = tecla - ord("0")
+            if 1 <= solo <= len(pasos):
+                return (solo, timeout)
+        if tecla in (ord("t"), ord("T")):
+            curses.echo()
+            try:
+                win.addstr(alto - 2, 1, "Timeout en segundos: ")
+                texto = win.getstr(alto - 2, 23, 6).decode().strip()
+                if texto.isdigit():
+                    timeout = int(texto)
+            except curses.error:
+                pass
+            curses.noecho()
 
 
 # ------------------------------------------------------------- métricas /proc
@@ -1498,9 +1758,13 @@ def tui(cfg):
                 return 0
             if tecla in (ord("1"), ord("2"), ord("3"), ord("4")):
                 nombre = list(cfg["perfiles"])[tecla - ord("1")]
-                curses.endwin()
-                ejecutar_perfil(cfg, nombre)
-                input("\nEnter para volver al panel...")
+                eleccion = selector_ejecucion_tui(win, cfg, nombre)
+                if eleccion is not None:
+                    solo, timeout = eleccion
+                    dashboard_en_vivo(win, cfg, nombre, solo=solo,
+                                      timeout=timeout)
+                    mensaje = (f"Perfil {nombre} terminado. "
+                               "q salir · 1-4 perfiles")
                 win.clear()
                 drivers = {n: f(cfg) for n, f in COMPROBADORES}
             elif tecla in (ord("i"), ord("I")):
@@ -1805,7 +2069,15 @@ def menu(cfg):
             elif op in ("24", "25", "26", "27"):
                 nombre = ["reconocimiento", "auditoria_propia",
                           "entorno_rf", "vigilancia"][int(op) - 24]
-                ejecutar_perfil(cfg, nombre)
+                pasos = cfg["perfiles"][nombre].get("pasos", [])
+                for i, p in enumerate(pasos, 1):
+                    print(f"  {i}. {p.get('tipo')}")
+                eleccion = input("¿Todas o solo una? [todas/número] ").strip().lower()
+                solo = int(eleccion) if eleccion.isdigit() else None
+                t = input(f"Timeout por paso en segundos "
+                          f"[{cfg.get('timeout_paso', 300)}, 0=sin límite]: ").strip()
+                ejecutar_perfil(cfg, nombre, solo=solo,
+                                timeout=int(t) if t.isdigit() else None)
             elif op == "28":
                 mostrar_drivers(cfg)
             elif op == "29":
@@ -1982,6 +2254,22 @@ def probar():
           and isinstance(sdr, dict))
     check("perfil desconocido devuelve 1",
           ejecutar_perfil(cfg, "no-existe", confirmar=False) == 1)
+    pasos_prueba = [{"tipo": "a"}, {"tipo": "b", "timeout": 5},
+                    {"tipo": "c"}]
+    check("dashboard: todas o solo una",
+          len(seleccionar_pasos(pasos_prueba, None)) == 3
+          and seleccionar_pasos(pasos_prueba, 2) == [(2, pasos_prueba[1])]
+          and seleccionar_pasos(pasos_prueba, "c") == [(3, pasos_prueba[2])]
+          and seleccionar_pasos(pasos_prueba, 9) == [])
+    check("dashboard: timeout argumento > paso > config",
+          timeout_de_paso(cfg, pasos_prueba[1], 9) == 9
+          and timeout_de_paso(cfg, pasos_prueba[1], None) == 5
+          and timeout_de_paso(cfg, pasos_prueba[0], None)
+          == cfg.get("timeout_paso", 300))
+    _DEADLINE_PASO[0] = time.time() - 1
+    codigo_to, _ = correr(["true"], timeout=5)
+    _DEADLINE_PASO[0] = None
+    check("dashboard: deadline corta el comando", codigo_to == -2)
     print(f"\nResultado: {'TODO VERDE' if not fallos else 'FALLOS: ' + str(fallos)}")
     return 0 if not fallos else 1
 
@@ -2003,8 +2291,18 @@ def main(argv):
                       f"({len(p.get('pasos', []))} pasos)")
             return 0
         if cmd == "perfil" and len(argv) > 2:
+            solo = timeout = None
+            resto = argv[3:]
+            for i, a in enumerate(resto):
+                if a == "--solo" and i + 1 < len(resto):
+                    v = resto[i + 1]
+                    solo = int(v) if v.isdigit() else v
+                elif a == "--timeout" and i + 1 < len(resto) \
+                        and resto[i + 1].isdigit():
+                    timeout = int(resto[i + 1])
             return ejecutar_perfil(cfg, argv[2],
-                                   confirmar="--si" not in argv)
+                                   confirmar="--si" not in argv,
+                                   solo=solo, timeout=timeout)
         if cmd == "menu":
             return menu(cfg)
         if cmd == "probar":

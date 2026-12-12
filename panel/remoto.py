@@ -164,7 +164,13 @@ def accion_perfil(params):
     if nombre not in cfg["perfiles"]:
         raise ValueError(f"perfil desconocido: {nombre!r}. "
                          f"Disponibles: {', '.join(cfg['perfiles'])}")
-    return capturar(panel.ejecutar_perfil, cfg, nombre, confirmar=False)
+    solo = params.get("solo")
+    if isinstance(solo, str) and solo.isdigit():
+        solo = int(solo)
+    timeout = params.get("timeout")
+    timeout = int(timeout) if str(timeout).isdigit() else None
+    return capturar(panel.ejecutar_perfil, cfg, nombre, confirmar=False,
+                    solo=solo, timeout=timeout)
 
 
 def accion_monitor(params):

@@ -109,6 +109,23 @@ Si el router le cambia la IP a la PC, el cliente lo nota al fallar la
 conexión, vuelve a buscar el panel por el beacon, actualiza su
 configuración y reintenta solo; no hay que re-emparejar.
 
+## Dashboard por ejecución
+
+Cada perfil corre con su propio dashboard en vivo dentro del panel
+(teclas 1-4): eliges **todas las opciones o solo una**, el **timeout por
+paso** (config `timeout_paso`, 0 = sin límite; cada paso puede traer su
+propio `timeout`), y durante la corrida ves estado, tiempo y resultado
+de cada paso. Teclas en vivo: `q` abortar, `s` saltar el paso actual,
+`+`/`-` timeout ±30 s. También por terminal y menú clásico:
+
+```bash
+python3 main.py perfil vigilancia --solo 3 --timeout 60 --si
+python3 main.py perfil entorno_rf --timeout 0 --si   # sin límite
+```
+
+Los pasos SDR (registro, exposición, ELRS) arrancan `rtl_tcp` solos si
+no responde, en vez de fallar con *connection refused* (Errno 111).
+
 Acciones permitidas (lista blanca, sin shell libre): estado, drivers,
 perfiles, perfil, monitor on/off, escáner WiFi, espectro, historial e
 informe, más subida/bajada de CSV a `panel/capturas/`. Token obligatorio en
