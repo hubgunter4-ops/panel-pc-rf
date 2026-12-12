@@ -3374,6 +3374,8 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 <ul id="aviones"></ul></div></div>
 <div class="panel"><h2>9 · REGISTRO POR SEÑAL RECIBIDA</h2>
 <table id="senales"><tr><th>hora</th><th>banda</th><th>MHz</th><th>dB</th><th>servicio</th></tr></table></div>
+<div class="panel"><h2>10 · ACCIONES Y ANÁLISIS DEL MODELO 3D</h2>
+<div id="acciones"></div><p id="analisis">Pulsa una acción: se ejecuta en la terminal del panel. El análisis resume la constelación actual.</p></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
 const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
@@ -3524,6 +3526,12 @@ async function refrescar(){
     m.fillText('sin aviones: arranca dump1090 (menú 19)',150,150);}
   document.getElementById('aviones').innerHTML=
    conPos.slice(0,8).map(a=>`<li>✈ <span class="id">${a.hex||'?'}</span> ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt</li>`).join('');
+  const top=[...d.frecuencias].sort((a,b)=>b.pico_db-a.pico_db)[0];
+  const corrTop=(d.correlaciones||[])[0];
+  document.getElementById('analisis').textContent=
+   `Análisis: ${d.frecuencias.length} frecuencias · ${d.capas.length} capas · `+
+   `${(d.senales||[]).length} señales · dominante ${top?top.freq_mhz.toFixed(2)+' MHz '+top.servicio:'—'} · `+
+   `correlación mayor ${corrTop?corrTop.a.toFixed(2)+'↔'+corrTop.b.toFixed(2)+' ('+corrTop.fuerza.toFixed(2)+')':'—'}`;
   document.getElementById('senales').innerHTML=
    '<tr><th>hora</th><th>banda</th><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
    (d.senales||[]).slice(-20).reverse().map(s=>`<tr><td>${(s.fecha_hora||'').slice(11,19)}</td><td>${s.banda}</td><td class="id">${s.freq_mhz}</td><td>${s.potencia_db}</td><td>${s.servicio}</td></tr>`).join('');
@@ -3533,6 +3541,16 @@ async function refrescar(){
   document.getElementById('disp').innerHTML=
    d.dispositivos.map(x=>`<li>${x.modelo} <span class="id">#${x.id}</span> x${x.veces} · ${x.ultimo_dato||''}</li>`).join('')||'<li>sin dispositivos</li>';
 }
+const ACCIONES=['frecuencias','gemelo','mapa','dispositivos','nfc','ocupacion','radar','calor'];
+document.getElementById('acciones').innerHTML=ACCIONES.map(a=>
+ `<button onclick="accion('${a}')" style="background:#14202e;color:#ffb454;border:1px solid #334;padding:6px 12px;margin:3px;cursor:pointer;font-family:monospace">${a}</button>`).join('');
+async function accion(nombre){
+  const r=await(await fetch('/api/accion',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({accion:nombre})})).json();
+  document.getElementById('analisis').textContent=
+    r.ok?`Acción ${nombre} enviada: ejecutando en terminal…`:`Error: ${r.error}`;
+  setTimeout(refrescar,3000);}
 refrescar();setInterval(refrescar,2000);
 </script></body></html>"""
 
@@ -3550,6 +3568,50 @@ refrescar();setInterval(refrescar,2000);
                 return
             self.send_response(200)
             self.send_header("Content-Type", tipo)
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+
+        def do_POST(self):
+            import threading as _th
+            if self.path != "/api/accion":
+                self.send_response(404); self.end_headers(); return
+            try:
+                largo = int(self.headers.get("Content-Length", 0))
+                peticion = _json.loads(self.rfile.read(largo) or b"{}")
+            except (ValueError, TypeError):
+                peticion = {}
+            accion = peticion.get("accion", "")
+            permitidas = {
+                "frecuencias": lambda: mostrar_frecuencias(cfg),
+                "gemelo": lambda: gemelo_digital_entorno(cfg),
+                "mapa": lambda: mapa_senales_entorno(cfg),
+                "dispositivos": lambda: registrar_dispositivos_rtl(cfg, 30),
+                "nfc": lambda: mostrar_registro_nfc(cfg),
+                "ocupacion": lambda: ocupacion_servicios(cfg),
+                "radar": lambda: radar_frecuencias(cfg),
+                "calor": lambda: mapa_calor_banda_hora(cfg),
+            }
+            if accion not in permitidas:
+                cuerpo = _json.dumps(
+                    {"ok": False, "error": f"acción no permitida: {accion}"}
+                ).encode()
+                self.send_response(400)
+            else:
+                print(f"[127] acción recibida: {accion}", flush=True)
+                def ejecutar():
+                    try:
+                        resultado = permitidas[accion]()
+                        print(f"[127] {accion} terminado:\n{resultado}",
+                              flush=True)
+                    except Exception as e:
+                        print(f"[127] {accion} falló: {e}", flush=True)
+                _th.Thread(target=ejecutar, daemon=True).start()
+                cuerpo = _json.dumps(
+                    {"ok": True, "accion": accion,
+                     "mensaje": "ejecutando; mira la terminal"}).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(cuerpo)))
             self.end_headers()
             self.wfile.write(cuerpo)
