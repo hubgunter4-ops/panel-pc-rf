@@ -145,6 +145,15 @@ def cargar_config():
                     cfg[k] = v
         except (OSError, json.JSONDecodeError) as e:
             print(f"[!] Config ilegible ({e}); uso valores por defecto.")
+    # La config guardada puede traer un nombre viejo (wlan0) que ya no
+    # existe en esta máquina: los nombres reales de `iw dev` mandan sobre
+    # el archivo en cada arranque, sin necesidad de editarlo a mano.
+    # detectar_interfaces_wifi se define más abajo; en tiempo de llamada
+    # ya existe. Si `iw` falta, deja la config tal cual.
+    try:
+        detectar_interfaces_wifi(cfg)
+    except Exception:
+        pass
     return cfg
 
 
@@ -447,13 +456,17 @@ def instalar(cfg, confirmar=True, log=print):
 
 # ---------------------------------------------------------------- pasos WiFi
 
-def detectar_interfaces_wifi(cfg):
+def detectar_interfaces_wifi(cfg, texto=None):
     """Lee `iw dev` y actualiza cfg con los nombres reales de interfaz.
 
     airmon-ng responde «Run without any arguments...» cuando el nombre
     configurado (wlan0) no existe; en Ubuntu suele ser wlpXsY.
+    `texto` permite probar el parseo sin hardware (autoprueba).
     """
-    codigo, out = correr(["iw", "dev"], timeout=10)
+    if texto is None:
+        codigo, out = correr(["iw", "dev"], timeout=10)
+    else:
+        out = texto
     actual, tipo = None, None
     for linea in out.splitlines():
         linea = linea.strip()
@@ -1829,6 +1842,20 @@ def probar():
     print("Autoprueba panel-pc v2 (sin hardware):")
     cfg = cargar_config()
     check("config carga con 4 perfiles", len(cfg["perfiles"]) == 4)
+    cfg_vieja = dict(cfg, interfaz_wifi="wlan0", interfaz_monitor="wlan0mon")
+    detectar_interfaces_wifi(cfg_vieja, texto=(
+        "phy#0\n"
+        "\tInterface wlp2s0f0mon\n"
+        "\t\ttype monitor\n"
+        "\tInterface wlp2s0f0\n"
+        "\t\ttype managed\n"))
+    check("autodetección corrige config vieja wlan0 -> wlp2s0f0",
+          cfg_vieja["interfaz_wifi"] == "wlp2s0f0"
+          and cfg_vieja["interfaz_monitor"] == "wlp2s0f0mon")
+    cfg_sin_iw = dict(cfg, interfaz_wifi="wlp2s0f0")
+    detectar_interfaces_wifi(cfg_sin_iw, texto="")
+    check("autodetección sin iw deja la config intacta",
+          cfg_sin_iw["interfaz_wifi"] == "wlp2s0f0")
     check("todos los pasos de perfiles existen",
           all(p["tipo"] in PASOS
               for perfil in cfg["perfiles"].values()
