@@ -214,6 +214,7 @@ ACCIONES = {
         cfg, float(p.get("freq_mhz", 98.5))),
     "dispositivos": lambda p: panel.mostrar_dispositivos_rtl(cfg),
     "nfc": lambda p: panel.mostrar_registro_nfc(cfg),
+    "mapa": lambda p: panel.mapa_senales_entorno(cfg),
     "informe": lambda p: accion_informe(),
 }
 

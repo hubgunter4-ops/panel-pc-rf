@@ -2869,6 +2869,75 @@ def mostrar_dispositivos_rtl(cfg, limite=25):
                 lineas)
 
 
+def mapa_senales_entorno(cfg):
+    """Mapa de señales del entorno: frecuencias + dispositivos + NFC.
+
+    Vista terminal (frecuencia log x potencia) y mapa HTML en capturas/.
+    """
+    import html as _html
+    import math
+    frecuencias = frecuencias_entorno(cfg, limite=60)
+    dispositivos = leer_dispositivos_rtl(cfg)
+    if not frecuencias and not dispositivos:
+        return ("Sin señales registradas: corre el registro del entorno "
+                "y el registro de dispositivos primero.")
+    ancho, alto = 72, 18
+    rejilla = [[" "] * ancho for _ in range(alto)]
+    lo, hi = math.log10(24), math.log10(1766)
+    for e in frecuencias:
+        cx = int((math.log10(max(24, e["freq_mhz"])) - lo) / (hi - lo)
+                 * (ancho - 1))
+        cy = int((1 - max(0.0, min(1.0, e["pico_db"] / 60))) * (alto - 1))
+        rejilla[cy][cx] = "•" if e["pico_db"] >= 40 else "·"
+    eje = "".join("|" if f in (88, 433, 915, 1090) else "-"
+                  for f in [10 ** (lo + (hi - lo) * i / (ancho - 1))
+                            for i in range(ancho)])
+    lineas = ["".join(f) for f in rejilla] + [eje,
+              "24MHz    FM      433        915   ADS-B        1766MHz"]
+    # Mapa HTML compartible
+    puntos = []
+    for e in frecuencias:
+        x = (math.log10(max(24, e["freq_mhz"])) - lo) / (hi - lo) * 100
+        y = 100 - max(0.0, min(1.0, e["pico_db"] / 60)) * 100
+        puntos.append(
+            f'<div class="p" style="left:{x:.1f}%;top:{y:.1f}%" '
+            f'title="{e["freq_mhz"]:.2f} MHz · {e["pico_db"]:.0f} dB · '
+            f'{_html.escape(e["servicio"])}"></div>')
+    lista_disp = "".join(
+        f"<li>{_html.escape(d['modelo'])} id={_html.escape(d['id'])} "
+        f"x{d['veces']} · {_html.escape(d['ultimo_dato'])}</li>"
+        for d in dispositivos.values())
+    lista_freq = "".join(
+        f"<tr><td>{e['freq_mhz']:.2f}</td><td>{e['pico_db']:.1f}</td>"
+        f"<td>{e['veces']}</td><td>{_html.escape(e['servicio'])}</td></tr>"
+        for e in frecuencias[:30])
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    destino = os.path.join(cfg["carpeta_capturas"], "mapa-senales.html")
+    with open(destino, "w", encoding="utf-8") as f:
+        f.write(f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+<title>Mapa de señales del entorno</title><style>
+body{{background:#0b1020;color:#e8ecf8;font-family:system-ui;margin:24px}}
+.mapa{{position:relative;height:420px;background:linear-gradient(#16204a,#0b1020);
+border:1px solid #334;border-radius:12px}}
+.p{{position:absolute;width:10px;height:10px;border-radius:50%;
+background:#4ade80;box-shadow:0 0 12px #4ade80;transform:translate(-50%,-50%)}}
+table{{border-collapse:collapse}}td,th{{padding:4px 12px;border-bottom:1px solid #334}}
+</style></head><body><h1>Mapa de señales del entorno</h1>
+<p>Eje X: frecuencia 24-1766 MHz (log) · Eje Y: potencia</p>
+<div class="mapa">{''.join(puntos)}</div>
+<h2>Frecuencias recibidas</h2>
+<table><tr><th>MHz</th><th>pico dB</th><th>veces</th><th>servicio</th></tr>
+{lista_freq}</table>
+<h2>Dispositivos inalámbricos RTL ({len(dispositivos)})</h2>
+<ul>{lista_disp or '<li>sin dispositivos registrados</li>'}</ul>
+</body></html>""")
+    resumen = [f"{len(frecuencias)} frecuencias · "
+               f"{len(dispositivos)} dispositivos RTL",
+               f"Mapa HTML: {destino}"]
+    return caja("MAPA DE SEÑALES DEL ENTORNO",
+                lineas + [""] + resumen, ancho=ancho + 4)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2898,6 +2967,7 @@ def menu(cfg):
             " 37. Visuales RTL (cascada, calor, radar, IQ…)",
             " 38. Dashboard modo live (espectro + cascada en vivo)",
             " 39. Registrar dispositivos RTL (rtl_433)  40. Registro NFC",
+            " 41. Mapa de señales del entorno",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3010,6 +3080,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "41":
+                print(mapa_senales_entorno(cfg))
             elif op == "40":
                 print(mostrar_registro_nfc(cfg))
             elif op == "39":
@@ -3264,6 +3336,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "mapa":
+            print(mapa_senales_entorno(cfg))
+            return 0
         if cmd == "dispositivos":
             if len(argv) > 2 and argv[2] == "registrar":
                 seg = int(argv[3]) if len(argv) > 3 and argv[3].isdigit() else 60
