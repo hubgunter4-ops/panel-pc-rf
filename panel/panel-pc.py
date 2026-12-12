@@ -1034,6 +1034,17 @@ def parsear_sbs(linea):
             "velocidad": c[12], "lat": c[14], "lon": c[15]}
 
 
+def _dir_adsb(cfg):
+    return os.path.join(cfg["carpeta_capturas"], "adsb")
+
+
+def _rutas_aircraft(cfg):
+    import glob as _glob
+    return [os.path.join(_dir_adsb(cfg), "aircraft.json")] + \
+        _glob.glob("/run/dump1090*/aircraft.json") + \
+        _glob.glob("/tmp/dump1090*/aircraft.json")
+
+
 def paso_sdr_adsb(cfg, paso, log):
     """8. ADS-B 1090 MHz con dump1090/readsb si están instalados."""
     seg = int(paso.get("segundos", 60))
@@ -1046,7 +1057,9 @@ def paso_sdr_adsb(cfg, paso, log):
     ocupado = liberar_dongle(cfg)
     if ocupado:
         return ocupado
-    cmd = ["timeout", str(seg), binario, "--net", "--quiet"]
+    os.makedirs(_dir_adsb(cfg), exist_ok=True)
+    cmd = ["timeout", str(seg), binario, "--net", "--quiet",
+           "--write-json", _dir_adsb(cfg), "--write-json-every", "1"]
     log(f"$ {' '.join(cmd)}  (aviones en http://localhost:8080)")
     correr(cmd, timeout=seg + 15)
     return f"ADS-B escuchando {seg}s en 1090 MHz"
@@ -1948,6 +1961,16 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("x"), ord("X")):
+                curses.endwin()
+                print(lanzar_sdrangel(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
+            elif tecla in (ord("y"), ord("Y")):
+                curses.endwin()
+                print(lanzar_gqrx(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
             elif tecla in (ord("g"), ord("G")):
                 curses.endwin()
                 dashboard_live_3d(cfg)
@@ -2128,6 +2151,23 @@ def tui(cfg):
                   f"[i] instalar herramientas ({distro_id})"
                   + (f" — faltan {len(faltan)}" if faltan else " — completas"),
                   C["aviso"] if faltan else C["ok"], col_der - 4)
+
+            # --- panel opciones (derecha)
+            y0 = y0 + h_perf
+            h_op = 8
+            dibujar_panel(win, y0, x0, h_op, col_der,
+                          "opciones", C["borde"])
+            opciones = [
+                "[g] live 3D registros   [l] dashboard live",
+                "[v] visuales RTL        [f] frecuencias",
+                "[k] calibración PPM     [s] sintonizador",
+                "[x] SDRangel gráfico    [y] GQRX gráfico",
+                "[w] escáner WiFi        [c] cascada SDR",
+                "[m] monitor on/off      [d] drivers",
+            ]
+            for i, linea in enumerate(opciones):
+                texto(win, y0 + 1 + i, x0 + 2, linea, C["titulo"],
+                      col_der - 4)
 
             # --- panel procesos (derecha abajo)
             y0 = y0 + h_perf
@@ -2568,8 +2608,7 @@ def mapa_adsb(cfg, segundos=30):
     """7. Mapa ASCII de aviones ADS-B (dump1090 aircraft.json)."""
     import glob as _glob
     import json as _json
-    rutas = _glob.glob("/run/dump1090*/aircraft.json") + \
-        _glob.glob("/tmp/dump1090*/aircraft.json")
+    rutas = _rutas_aircraft(cfg)
     aviones = []
     for ruta in rutas:
         try:
@@ -3298,8 +3337,7 @@ def _crear_servidor_web_3d(cfg, puerto=8770):
         correlaciones.sort(key=lambda c: -c["fuerza"])
         aviones = []
         import glob as _glob
-        for ruta_json in _glob.glob("/run/dump1090*/aircraft.json") + \
-                _glob.glob("/tmp/dump1090*/aircraft.json"):
+        for ruta_json in _rutas_aircraft(cfg):
             try:
                 with open(ruta_json, encoding="utf-8") as f:
                     aviones = _json.load(f).get("aircraft", [])
@@ -3384,9 +3422,9 @@ const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
 'GSM900 bajada':'#ffd166','2 m radioaficionado':'#4dd0e1'};
 function colorServicio(s){return COLORES_SERVICIO[s]||'#9fb4ff';}
 // Constelación 3D del registro: arrastrar rotar · rueda zoom
-let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[],velY=0.004,ultimoToque=0;
+let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[],proj3d=[],velY=0.004,ultimoToque=0,downX=0,downY=0;
 const lienzo=document.getElementById('c');
-lienzo.addEventListener('pointerdown',e=>{arrastrando=true;px=e.clientX;py=e.clientY;});
+lienzo.addEventListener('pointerdown',e=>{arrastrando=true;px=e.clientX;py=e.clientY;downX=e.clientX;downY=e.clientY;});
 window.addEventListener('pointerup',()=>arrastrando=false);
 window.addEventListener('pointermove',e=>{if(!arrastrando)return;
   velY=(e.clientX-px)*0.01;rotY+=velY;rotX+=(e.clientY-py)*0.01;
@@ -3410,7 +3448,7 @@ function dibujarConstelacion(d){
     const rad=70+Math.min(1,f.pico_db/70)*300;
     const aa=a+i*2.39996*0.35;puntos3d.push({x:Math.cos(aa)*rad,y:110-i*11,z:Math.sin(aa)*rad,
       etiqueta:i<10?f.freq_mhz.toFixed(1):'',servicio:f.servicio,freq:f.freq_mhz,
-      color:colorServicio(f.servicio),r:2.5+Math.min(6,(f.veces||1))});});
+      color:colorServicio(f.servicio),db:f.pico_db,veces:f.veces||1,r:2.5+Math.min(6,(f.veces||1))});});
   // Repulsión: separar puntos pegados
   for(let paso=0;paso<24;paso++)for(let i=0;i<puntos3d.length;i++)
     for(let j=i+1;j<puntos3d.length;j++){
@@ -3420,7 +3458,7 @@ function dibujarConstelacion(d){
       if(dist<70){const empuje=(70-dist)/dist*0.5;
         a.x-=dx*empuje;a.y-=dy*empuje;a.z-=dz*empuje;
         b.x+=dx*empuje;b.y+=dy*empuje;b.z+=dz*empuje;}}
-  const proj=puntos3d.map(p=>proyectar(p,W,H));
+  const proj=puntos3d.map(p=>proyectar(p,W,H));proj3d=proj;
   // Conexiones solo dentro del mismo servicio
   ctx.strokeStyle='rgba(255,180,84,0.28)';
   for(let i=0;i<puntos3d.length;i++)for(let j=i+1;j<puntos3d.length;j++){
@@ -3533,7 +3571,8 @@ async function refrescar(){
    conPos.slice(0,8).map(a=>`<li>✈ <span class="id">${a.hex||'?'}</span> ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt</li>`).join('');
   const top=[...d.frecuencias].sort((a,b)=>b.pico_db-a.pico_db)[0];
   const corrTop=(d.correlaciones||[])[0];
-  document.getElementById('analisis').textContent=
+  if(Date.now()<analisisFijadoHasta){/* selección del usuario: no pisar */}
+  else document.getElementById('analisis').textContent=
    `Análisis: ${d.frecuencias.length} frecuencias · ${d.capas.length} capas · `+
    `${(d.senales||[]).length} señales · dominante ${top?top.freq_mhz.toFixed(2)+' MHz '+top.servicio:'—'} · `+
    `correlación mayor ${corrTop?corrTop.a.toFixed(2)+'↔'+corrTop.b.toFixed(2)+' ('+corrTop.fuerza.toFixed(2)+')':'—'}`;
@@ -3548,7 +3587,9 @@ async function refrescar(){
 }
 
 // Cada modelo usable: clic selecciona y analiza
-function seleccionar(texto){document.getElementById('analisis').textContent=texto;}
+let analisisFijadoHasta=0;
+function seleccionar(texto){analisisFijadoHasta=Date.now()+15000;
+  document.getElementById('analisis').textContent=texto;}
 document.getElementById('radar').addEventListener('click',e=>{
   const r=e.target.getBoundingClientRect();
   const x=(e.clientX-r.left)/r.width*420,y=(e.clientY-r.top)/r.height*300;
@@ -3573,8 +3614,22 @@ document.getElementById('espectro').addEventListener('click',e=>{
 document.getElementById('adsb').addEventListener('click',e=>{
   const conPos=(ultimosDatos.aviones||[]).filter(a=>a.lat&&a.lon);
   if(!conPos.length){seleccionar('ADS-B → sin aviones: arranca dump1090 (menú 19)');return;}
-  const a=conPos[0];
+  const r=e.target.getBoundingClientRect();
+  const x=(e.clientX-r.left)/r.width*640,y=(e.clientY-r.top)/r.height*300;
+  const lat0=conPos.reduce((s,a)=>s+a.lat,0)/conPos.length;
+  const lon0=conPos.reduce((s,a)=>s+a.lon,0)/conPos.length;
+  let a=conPos[0],dist=1e9;
+  conPos.forEach(av=>{const dx=320+(av.lon-lon0)*900-x,dy=150-(av.lat-lat0)*900-y;
+    const dd=dx*dx+dy*dy;if(dd<dist){dist=dd;a=av;}});
   seleccionar(`ADS-B → ICAO ${a.hex||'?'} ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt`);});
+lienzo.addEventListener('pointerup',e=>{
+  if(Math.hypot(e.clientX-downX,e.clientY-downY)>6)return; // fue arrastre
+  const r=lienzo.getBoundingClientRect();
+  const x=(e.clientX-r.left)/r.width*1100,y=(e.clientY-r.top)/r.height*400;
+  let mejor=null,dist=1e9;
+  puntos3d.forEach((p,i)=>{const dx=proj3d[i][0]-x,dy=proj3d[i][1]-y;
+    const dd=dx*dx+dy*dy;if(dd<dist){dist=dd;mejor=p;}});
+  if(mejor&&dist<3600)seleccionar(`Constelación → ${mejor.freq.toFixed(2)} MHz · ${mejor.db.toFixed(1)} dB · ${mejor.servicio} · vista x${mejor.veces}`);});
 lienzo.addEventListener('dblclick',()=>{rotX=-0.4;rotY=0.6;zoom=1;
   seleccionar('Constelación → vista reiniciada');});
 const ACCIONES=['frecuencias','gemelo','mapa','dispositivos','nfc','ocupacion','radar','calor'];
@@ -3584,8 +3639,7 @@ async function accion(nombre){
   const r=await(await fetch('/api/accion',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({accion:nombre})})).json();
-  document.getElementById('analisis').textContent=
-    r.ok?`Acción ${nombre} enviada: ejecutando en terminal…`:`Error: ${r.error}`;
+  seleccionar(r.ok?`Acción ${nombre} enviada: ejecutando en terminal…`:`Error: ${r.error}`);
   setTimeout(refrescar,3000);}
 refrescar();setInterval(refrescar,2000);
 </script></body></html>"""
@@ -3720,6 +3774,26 @@ def todo_3d(cfg, puerto=8770, abrir_navegador=True):
             servidor.server_close()
 
 
+def lanzar_gqrx(cfg, log=print):
+    """Lanza GQRX gráfico con el dongle (rtl=0, 2.4 MSps)."""
+    ejecutable = shutil.which("gqrx")
+    if not ejecutable:
+        return ("GQRX no está instalado. En Ubuntu: "
+                "sudo apt install gqrx-sdr. Config: device rtl=0, "
+                "sample rate 2400000, LNA 30-40 dB, AGC off para medir.")
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado + " Ciérralo y vuelve a lanzar GQRX."
+    log(f"$ {ejecutable} &")
+    try:
+        subprocess.Popen([ejecutable], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return f"no se pudo lanzar GQRX: {e}"
+    return ("GQRX lanzado (rtl=0, 2.4 MSps). El dongle queda ocupado: "
+            "ciérralo antes de medir con el panel.")
+
+
 def lanzar_sdrangel(cfg, log=print):
     """Lanza SDRangel gráfico con el dongle RTL2832.
 
@@ -3782,6 +3856,7 @@ def menu(cfg):
             " 44. Localhost visual 3D + listado live (127.0.0.1:8770)",
             " 45. Lanzar SDRangel (gráfico, usa el dongle)",
             " 46. TODO 3D en una terminal (mide + sirve + abre navegador)",
+            " 47. Lanzar GQRX (gráfico, usa el dongle)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3894,6 +3969,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "47":
+                print(lanzar_gqrx(cfg, log))
             elif op == "46":
                 todo_3d(cfg)
             elif op == "45":
@@ -4156,6 +4233,18 @@ def probar():
     finally:
         _srv.shutdown()
         _srv.server_close()
+    with _tf.TemporaryDirectory() as _tmp_adsb:
+        _cfg_adsb = dict(cfg, carpeta_capturas=_tmp_adsb)
+        os.makedirs(_dir_adsb(_cfg_adsb), exist_ok=True)
+        with open(os.path.join(_dir_adsb(_cfg_adsb), "aircraft.json"),
+                  "w", encoding="utf-8") as _f:
+            json.dump({"aircraft": [{"hex": "abc123", "flight": "TEST1",
+                                     "lat": 19.4, "lon": -99.1,
+                                     "alt_baro": 10000, "gs": 250}]}, _f)
+        check("adsb: aircraft.json propio alimenta el mapa",
+              "TEST1" in mapa_adsb(_cfg_adsb)
+              and _rutas_aircraft(_cfg_adsb)[0].endswith(
+                  os.path.join("adsb", "aircraft.json")))
     check("registro: NFC y dispositivos degradan sin datos",
           isinstance(mostrar_registro_nfc(cfg), str)
           and isinstance(mostrar_dispositivos_rtl(cfg), str))
@@ -4189,6 +4278,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "gqrx":
+            print(lanzar_gqrx(cfg))
+            return 0
         if cmd == "sdrangel":
             print(lanzar_sdrangel(cfg))
             return 0
