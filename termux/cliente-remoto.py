@@ -146,13 +146,17 @@ def accion(cfg, nombre, params=None):
 def main(argv):
     if len(argv) > 1 and argv[1] == "buscar":
         print("Buscando el panel en la red local…")
-        paneles = buscar_panel()
+        paneles = buscar_panel(segundos=8) or buscar_panel(segundos=8)
         if not paneles:
             print("No se encontró ningún panel. ¿Está corriendo "
                   "`python3 main.py servidor` y ambos en la misma WiFi?")
             return 1
         for ip, puerto, equipo in paneles:
             print(f"  {equipo}: http://{ip}:{puerto}/")
+        cfg = cargar_cfg()
+        cfg.update({"host": paneles[0][0], "puerto": paneles[0][1]})
+        guardar_cfg(cfg)
+        print("Dirección guardada para emparejar.")
         return 0
     if len(argv) > 1 and argv[1] == "emparejar":
         if len(argv) < 3:
@@ -162,7 +166,7 @@ def main(argv):
         cfg = cargar_cfg()
         # Buscar siempre primero: una IP guardada puede estar vieja.
         print("Buscando el panel en la red local…")
-        paneles = buscar_panel()
+        paneles = buscar_panel(segundos=8) or buscar_panel(segundos=8)
         if paneles:
             ip, puerto, equipo = paneles[0]
             print(f"Panel encontrado: {equipo} en {ip}:{puerto}")
