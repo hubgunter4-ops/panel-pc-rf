@@ -447,16 +447,51 @@ def instalar(cfg, confirmar=True, log=print):
 
 # ---------------------------------------------------------------- pasos WiFi
 
+def detectar_interfaces_wifi(cfg):
+    """Lee `iw dev` y actualiza cfg con los nombres reales de interfaz.
+
+    airmon-ng responde «Run without any arguments...» cuando el nombre
+    configurado (wlan0) no existe; en Ubuntu suele ser wlpXsY.
+    """
+    codigo, out = correr(["iw", "dev"], timeout=10)
+    actual, tipo = None, None
+    for linea in out.splitlines():
+        linea = linea.strip()
+        if linea.startswith("Interface "):
+            actual = linea.split()[1]
+        elif linea.startswith("type ") and actual:
+            tipo = linea.split()[1]
+            if tipo == "monitor":
+                cfg["interfaz_monitor"] = actual
+            elif tipo in ("managed", "AP"):
+                cfg["interfaz_wifi"] = actual
+    return cfg
+
+
 def paso_wifi_monitor(cfg, paso, log):
     accion = paso.get("accion", "on")
     if not shutil.which("airmon-ng"):
         return "airmon-ng no está instalado (opción instalar)"
+    detectar_interfaces_wifi(cfg)
     if accion == "on":
+        codigo, out = correr(["iw", "dev", cfg["interfaz_monitor"], "info"],
+                             timeout=10)
+        if "type monitor" in out:
+            return (f"monitor ya activo en {cfg['interfaz_monitor']}")
         cmd = ["sudo", "airmon-ng", "start", cfg["interfaz_wifi"]]
     else:
         cmd = ["sudo", "airmon-ng", "stop", cfg["interfaz_monitor"]]
     log(f"$ {' '.join(cmd)}")
     codigo, out = correr(cmd, timeout=30)
+    detectar_interfaces_wifi(cfg)
+    if accion == "on":
+        codigo2, out2 = correr(["iw", "dev", cfg["interfaz_monitor"], "info"],
+                               timeout=10)
+        if "type monitor" in out2:
+            return f"monitor activo en {cfg['interfaz_monitor']}"
+        return ("no se pudo activar monitor en "
+                f"{cfg['interfaz_wifi']}: "
+                + (out.splitlines()[-1] if out else f"código {codigo}"))
     return out.splitlines()[-1] if out else f"código {codigo}"
 
 
