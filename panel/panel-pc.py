@@ -1945,6 +1945,10 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("g"), ord("G")):
+                curses.endwin()
+                dashboard_live_3d(cfg)
+                win.clear()
             elif tecla in (ord("l"), ord("L")):
                 curses.endwin()
                 dashboard_live(cfg)
@@ -3033,6 +3037,114 @@ def gemelo_digital_entorno(cfg):
     return caja("GEMELO DIGITAL DEL ENTORNO RF", lineas)
 
 
+def dashboard_live_3d(cfg):
+    """Apartado live 3D continuo: terreno espectral isométrico en vivo.
+
+    Ejes: frecuencia (X), tiempo (profundidad), potencia (altura).
+    Integra frecuencias del entorno, dispositivos y anomalías del gemelo.
+    Teclas: b banda · q salir.
+    """
+    import curses
+    import threading
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    estado = {"banda": "433", "filas": [], "error": "", "seguir": True}
+
+    def barrer():
+        while estado["seguir"]:
+            lo, hi, _ = BANDAS_SDR[estado["banda"]]
+            destino = "/tmp/panel-live3d.csv"
+            cmd = ["rtl_power", "-f",
+                   f"{lo/1e6:.0f}M:{hi/1e6:.0f}M:50k", "-g", "40",
+                   "-i", "1", "-1", destino]
+            if cfg.get("ppm") is not None:
+                cmd[1:1] = ["-p", str(cfg["ppm"])]
+            codigo, out = correr(cmd, timeout=60)
+            if codigo != 0 or not os.path.exists(destino):
+                estado["error"] = out.splitlines()[-1] if out else "rtl_power falló"
+                time.sleep(2)
+                continue
+            puntos = leer_rtl_power(destino)
+            if puntos:
+                estado["filas"] = (estado["filas"] + [puntos])[-16:]
+                estado["error"] = ""
+
+    def principal(win):
+        curses.curs_set(0)
+        win.timeout(250)
+        threading.Thread(target=barrer, daemon=True).start()
+        bandas = list(BANDAS_SDR)
+        while True:
+            tecla = win.getch()
+            if tecla in (ord("q"), ord("Q")):
+                estado["seguir"] = False
+                return 0
+            if tecla in (ord("b"), ord("B")):
+                i = bandas.index(estado["banda"])
+                estado["banda"] = bandas[(i + 1) % len(bandas)]
+                estado["filas"] = []
+            alto, ancho = win.getmaxyx()
+            win.erase()
+            lo, hi, titulo = BANDAS_SDR[estado["banda"]]
+            try:
+                win.addstr(0, 1, f"LIVE 3D CONTINUO · {titulo} "
+                                 f"({lo/1e6:.0f}-{hi/1e6:.0f} MHz) · "
+                                 "X frecuencia · profundidad tiempo · "
+                                 "altura potencia · b banda · q salir",
+                           curses.A_BOLD)
+                if estado["error"]:
+                    win.addstr(2, 1, f"[!] {estado['error']}"[:ancho - 2])
+                filas = estado["filas"]
+                if filas:
+                    todos = [db for fila in filas for _, db in fila]
+                    piso, techo = min(todos), max(todos)
+                    cols = max(20, ancho - 40)
+                    base_y = min(alto - 10, 4 + len(filas) + 10)
+                    for prof, fila in enumerate(filas):
+                        dbs = [db for _, db in fila]
+                        grupo = max(1, len(dbs) // cols)
+                        barras = [max(dbs[i:i + grupo])
+                                  for i in range(0, len(dbs), grupo)][:cols]
+                        despl_x = prof * 2
+                        despl_y = -prof
+                        for x, db in enumerate(barras):
+                            altura = int(max(0.0, (db - piso)
+                                             / max(1, techo - piso)) * 10)
+                            for nivel in range(altura + 1):
+                                yy = base_y + despl_y - nivel
+                                xx = 2 + despl_x + x
+                                if 2 <= yy < alto - 8 and xx < ancho - 1:
+                                    simbolo = "#" if nivel == altura else "|"
+                                    win.addch(yy, xx, simbolo)
+                    pico = max((p for fila in filas for p in fila),
+                               key=lambda p: p[1])
+                    win.addstr(base_y + 2, 1,
+                               f"Pico {pico[1]:.1f} dB en "
+                               f"{pico[0]/1e6:.2f} MHz "
+                               f"({servicio_rf(pico[0]/1e6)}) · "
+                               f"{len(filas)} capas de tiempo")
+                frecuencias = frecuencias_entorno(cfg, limite=3)
+                dispositivos = leer_dispositivos_rtl(cfg)
+                y = alto - 6
+                win.addstr(y, 1, "Entorno registrado:", curses.A_BOLD)
+                for i, e in enumerate(frecuencias):
+                    win.addstr(y + 1 + i, 1,
+                               f"  {e['freq_mhz']:>9.2f} MHz "
+                               f"{e['pico_db']:>6.1f} dB  {e['servicio']}"
+                               [:ancho - 2])
+                win.addstr(y + 4, 1,
+                           f"  dispositivos RTL: {len(dispositivos)} · "
+                           "gemelo: menú 42 · mapa: menú 41")
+            except curses.error:
+                pass
+            win.refresh()
+
+    return curses.wrapper(principal)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -3064,6 +3176,7 @@ def menu(cfg):
             " 39. Registrar dispositivos RTL (rtl_433)  40. Registro NFC",
             " 41. Mapa de señales del entorno",
             " 42. Gemelo digital RF (línea base + anomalías)",
+            " 43. Live 3D continuo (terreno espectral)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3176,6 +3289,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "43":
+                dashboard_live_3d(cfg)
             elif op == "42":
                 print(gemelo_digital_entorno(cfg))
             elif op == "41":
@@ -3434,6 +3549,8 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "live3d":
+            return dashboard_live_3d(cfg)
         if cmd == "gemelo":
             print(gemelo_digital_entorno(cfg))
             return 0
