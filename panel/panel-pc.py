@@ -3247,46 +3247,87 @@ def servidor_web_3d(cfg, puerto=8770):
         }
 
     pagina = """<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
-<title>Live 3D · registro continuo</title><style>
-body{background:#0b1020;color:#e8ecf8;font-family:system-ui;margin:20px}
-canvas{background:linear-gradient(#16204a,#0b1020);border:1px solid #334;
-border-radius:12px;width:100%}
-table{border-collapse:collapse}td,th{padding:3px 10px;border-bottom:1px solid #334}
-.columnas{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+<title>PANEL PC RF · Live 3D registro continuo</title><style>
+*{box-sizing:border-box}body{background:#05080d;color:#d7e3f4;
+font-family:ui-monospace,Menlo,Consolas,monospace;margin:0;padding:14px}
+header{display:flex;justify-content:space-between;border:1px solid #1d2b3a;
+padding:8px 12px;background:#081019}
+header b{color:#ffb454;letter-spacing:2px}.rx{color:#39e6c3}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:10px 0}
+.kpi{border:1px solid #1d2b3a;background:#081019;padding:10px}
+.kpi .n{font-size:34px;color:#ffb454}.kpi .e{color:#7f96ad;font-size:11px;
+letter-spacing:1px}
+.rejilla{display:grid;grid-template-columns:2fr 1fr;gap:10px}
+.panel{border:1px solid #1d2b3a;background:#081019;padding:10px;margin-bottom:10px}
+.panel h2{color:#ffb454;font-size:12px;letter-spacing:2px;margin:0 0 8px}
+canvas{width:100%;background:linear-gradient(#0a1626,#05080d)}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td,th{padding:3px 8px;border-bottom:1px solid #14202e;text-align:left}
+th{color:#7f96ad}.id{color:#39e6c3}ul{margin:0;padding-left:16px;font-size:12px}
+footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px}
 </style></head><body>
-<h1>Live 3D · registro continuo del entorno</h1>
-<canvas id="c" width="1100" height="420"></canvas>
-<div class="columnas"><div><h2>Capas registradas (live)</h2>
-<table id="capas"><tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th></tr></table></div>
-<div><h2>Frecuencias del entorno</h2><table id="freq">
-<tr><th>MHz</th><th>dB</th><th>servicio</th></tr></table>
-<h2>Dispositivos RTL</h2><ul id="disp"></ul></div></div>
+<header><div><b>PANEL PC RF</b> · LIVE 3D · REGISTRO CONTINUO</div>
+<div><span class="rx">● RX</span> <span id="reloj"></span></div></header>
+<div class="kpis">
+<div class="kpi"><div class="n" id="k-capas">0</div><div class="e">CAPAS REGISTRADAS</div></div>
+<div class="kpi"><div class="n" id="k-freq">0</div><div class="e">FRECUENCIAS ENTORNO</div></div>
+<div class="kpi"><div class="n" id="k-disp">0</div><div class="e">DISPOSITIVOS RTL</div></div>
+<div class="kpi"><div class="n" id="k-pico">—</div><div class="e">PICO ACTUAL MHz</div></div>
+</div>
+<div class="rejilla"><div>
+<div class="panel"><h2>TERRENO ESPECTRAL 3D · profundidad tiempo · altura potencia</h2>
+<canvas id="c" width="1100" height="400"></canvas></div>
+<div class="panel"><h2>LISTADO LIVE · REGISTRO CONTINUO</h2>
+<table id="capas"><tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th><th>media</th></tr></table></div>
+</div><div>
+<div class="panel"><h2>RADAR DE FRECUENCIAS</h2>
+<canvas id="radar" width="420" height="300"></canvas></div>
+<div class="panel"><h2>FRECUENCIAS DEL ENTORNO</h2>
+<table id="freq"><tr><th>MHz</th><th>dB</th><th>servicio</th></tr></table></div>
+<div class="panel"><h2>DISPOSITIVOS RTL · IDENTIFICADORES</h2><ul id="disp"></ul></div>
+</div></div>
+<footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
 async function refrescar(){
-  const d = await (await fetch('/api/datos')).json();
-  const ctx = document.getElementById('c').getContext('2d');
-  const W=1100,H=420; ctx.clearRect(0,0,W,H);
-  const capas=d.capas.slice(-40);
-  capas.forEach((capa,i)=>{
-    const x=60+i*24, prof=i*6;
-    const altura=Math.max(4,Math.min(300,(parseFloat(capa.pico_db)||0)*4));
-    ctx.fillStyle=`hsl(${220-i*4},90%,${35+i}%)`;
-    ctx.fillRect(x,H-40-prof-altura,16,altura);
-    ctx.fillStyle='#e8ecf8';ctx.font='10px system-ui';
-    if(i%4===0)ctx.fillText(capa.pico_freq_mhz,x-8,H-24-prof);
-  });
-  ctx.fillStyle='#9fb4ff';ctx.font='13px system-ui';
-  ctx.fillText('profundidad = tiempo · altura = potencia · etiqueta = pico MHz',60,24);
+  const d=await(await fetch('/api/datos')).json();
+  document.getElementById('reloj').textContent=new Date().toLocaleTimeString();
+  document.getElementById('k-capas').textContent=d.capas.length;
+  document.getElementById('k-freq').textContent=d.frecuencias.length;
+  document.getElementById('k-disp').textContent=d.dispositivos.length;
+  const ult=d.capas[d.capas.length-1];
+  document.getElementById('k-pico').textContent=ult?ult.pico_freq_mhz:'—';
+  const ctx=document.getElementById('c').getContext('2d');
+  const W=1100,H=400;ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='#14202e';for(let i=0;i<8;i++){ctx.beginPath();
+    ctx.moveTo(40,H-40-i*44);ctx.lineTo(W-20,H-40-i*44);ctx.stroke();}
+  d.capas.slice(-40).forEach((capa,i)=>{
+    const x=60+i*24,prof=i*5;
+    const altura=Math.max(4,Math.min(290,(parseFloat(capa.pico_db)||0)*4));
+    ctx.fillStyle=i%5?'#ffb454':'#39e6c3';
+    ctx.fillRect(x,H-40-prof-altura,15,altura);
+    ctx.fillStyle='#d7e3f4';ctx.font='10px monospace';
+    if(i%4===0)ctx.fillText(capa.pico_freq_mhz,x-8,H-22-prof);});
+  const r=document.getElementById('radar').getContext('2d');
+  r.clearRect(0,0,420,300);r.strokeStyle='#1d2b3a';
+  [40,80,120].forEach(rad=>{r.beginPath();r.arc(210,150,rad,0,7);r.stroke();});
+  d.frecuencias.forEach(f=>{
+    const a=(Math.log10(Math.max(24,f.freq_mhz))-Math.log10(24))/
+      (Math.log10(1766)-Math.log10(24))*Math.PI*2-Math.PI/2;
+    const rad=30+Math.min(1,f.pico_db/70)*105;
+    r.fillStyle='#ffb454';r.beginPath();
+    r.arc(210+Math.cos(a)*rad,150+Math.sin(a)*rad,4,0,7);r.fill();});
+  r.fillStyle='#39e6c3';r.font='12px monospace';
+  r.fillText(new Date().toLocaleTimeString().slice(0,5),192,154);
   document.getElementById('capas').innerHTML=
-    '<tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th></tr>'+
-    d.capas.slice(-15).reverse().map(c=>`<tr><td>${(c.fecha_hora||'').slice(11,19)}</td><td>${c.banda}</td><td>${c.pico_freq_mhz}</td><td>${c.pico_db}</td></tr>`).join('');
+   '<tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th><th>media</th></tr>'+
+   d.capas.slice(-15).reverse().map(c=>`<tr><td>${(c.fecha_hora||'').slice(11,19)}</td><td>${c.banda}</td><td class="id">${c.pico_freq_mhz}</td><td>${c.pico_db}</td><td>${c.media_db||''}</td></tr>`).join('');
   document.getElementById('freq').innerHTML=
-    '<tr><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
-    d.frecuencias.map(f=>`<tr><td>${f.freq_mhz.toFixed(2)}</td><td>${f.pico_db.toFixed(1)}</td><td>${f.servicio}</td></tr>`).join('');
+   '<tr><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
+   d.frecuencias.map(f=>`<tr><td class="id">${f.freq_mhz.toFixed(2)}</td><td>${f.pico_db.toFixed(1)}</td><td>${f.servicio}</td></tr>`).join('');
   document.getElementById('disp').innerHTML=
-    d.dispositivos.map(x=>`<li>${x.modelo} #${x.id} x${x.veces}</li>`).join('')||'<li>sin dispositivos</li>';
+   d.dispositivos.map(x=>`<li>${x.modelo} <span class="id">#${x.id}</span> x${x.veces} · ${x.ultimo_dato||''}</li>`).join('')||'<li>sin dispositivos</li>';
 }
-refrescar(); setInterval(refrescar,2000);
+refrescar();setInterval(refrescar,2000);
 </script></body></html>"""
 
     class Manejador(BaseHTTPRequestHandler):
