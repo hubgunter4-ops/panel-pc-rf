@@ -3303,16 +3303,18 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 <div class="kpi"><div class="n" id="k-pico">—</div><div class="e">PICO ACTUAL MHz</div></div>
 </div>
 <div class="rejilla"><div>
-<div class="panel"><h2>CONSTELACIÓN 3D DEL REGISTRO · arrastrar para rotar</h2>
+<div class="panel"><h2>1 · CONSTELACIÓN 3D DEL REGISTRO · arrastrar para rotar</h2>
 <canvas id="c" width="1100" height="400"></canvas></div>
-<div class="panel"><h2>LISTADO LIVE · REGISTRO CONTINUO</h2>
+<div class="panel"><h2>2 · LISTADO LIVE · REGISTRO CONTINUO</h2>
 <table id="capas"><tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th><th>media</th></tr></table></div>
 </div><div>
-<div class="panel"><h2>RADAR DE FRECUENCIAS</h2>
+<div class="panel"><h2>3 · RADAR DE FRECUENCIAS</h2>
 <canvas id="radar" width="420" height="300"></canvas></div>
-<div class="panel"><h2>FRECUENCIAS DEL ENTORNO</h2>
+<div class="panel"><h2>4 · FRECUENCIAS DEL ENTORNO</h2>
 <table id="freq"><tr><th>MHz</th><th>dB</th><th>servicio</th></tr></table></div>
-<div class="panel"><h2>DISPOSITIVOS RTL · IDENTIFICADORES</h2><ul id="disp"></ul></div>
+<div class="panel"><h2>5 · DISPOSITIVOS RTL · IDENTIFICADORES</h2><ul id="disp"></ul></div>
+<div class="panel"><h2>6 · CORRELACIONES DEL REGISTRO</h2>
+<table id="corr"><tr><th>frecuencia A</th><th>frecuencia B</th><th>fuerza</th><th>juntos</th></tr></table></div>
 </div></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
@@ -3428,6 +3430,9 @@ async function refrescar(){
   document.getElementById('freq').innerHTML=
    '<tr><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
    d.frecuencias.map(f=>`<tr><td class="id">${f.freq_mhz.toFixed(2)}</td><td>${f.pico_db.toFixed(1)}</td><td>${f.servicio}</td></tr>`).join('');
+  document.getElementById('corr').innerHTML=
+   '<tr><th>frecuencia A</th><th>frecuencia B</th><th>fuerza</th><th>juntos</th></tr>'+
+   (d.correlaciones||[]).slice(0,12).map(c=>`<tr><td class="id">${c.a.toFixed(2)}</td><td class="id">${c.b.toFixed(2)}</td><td>${c.fuerza.toFixed(2)}</td><td>${c.juntos}</td></tr>`).join('');
   document.getElementById('disp').innerHTML=
    d.dispositivos.map(x=>`<li>${x.modelo} <span class="id">#${x.id}</span> x${x.veces} · ${x.ultimo_dato||''}</li>`).join('')||'<li>sin dispositivos</li>';
 }
