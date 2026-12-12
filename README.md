@@ -58,9 +58,10 @@ Teclas en la TUI: `q` salir · `1-4` perfiles · `i` instalar · `d` drivers ·
 
 ## Control remoto desde Android
 
-En la PC:
+### En la PC (HP 205)
 
 ```bash
+cd ~/panel-pc-rf && git pull
 python3 main.py servidor
 ```
 
@@ -68,28 +69,41 @@ Muestra la URL local, el token y un código de emparejamiento de 6 dígitos
 (válido 10 minutos; si caduca, reinicia el servidor para uno nuevo).
 El servidor se anuncia solo en la red local (beacon UDP puerto 8766).
 
-El cliente vive en `termux/cliente-remoto.py`. Para tenerlo en el teléfono,
-clona el repo en Termux o copia ese archivo suelto a tu carpeta de Termux
-(por ejemplo, descárgalo y luego `cp ~/storage/downloads/cliente-remoto.py .`
-tras `termux-setup-storage`). Ya con el cliente en Termux basta:
+### Llevar el cliente al teléfono (elige una de las dos)
+
+**Opción A — clonar el repo en Termux:**
+
+```bash
+pkg install git python
+git clone https://github.com/hubgunter4-ops/panel-pc-rf.git
+cd panel-pc-rf/termux
+```
+
+**Opción B — copiar el archivo suelto:**
+
+Descarga `cliente-remoto.py` al teléfono y en Termux:
+
+```bash
+termux-setup-storage    # solo la primera vez
+cp ~/storage/downloads/cliente-remoto.py .
+```
+
+### Emparejar y usar (misma red WiFi)
 
 ```bash
 python3 cliente-remoto.py emparejar <codigo> [nombre]
 python3 cliente-remoto.py buscar      # encuentra el panel sin teclear IP
 python3 cliente-remoto.py sesiones    # sesiones conectadas y su estado
-```
-
-O desde el teléfono, en la misma red WiFi, abre esa URL en el navegador
-(botones de acciones) o usa el cliente Termux:
-
-```bash
-python3 cliente-remoto.py configurar <ip-de-la-pc> <token>
 python3 cliente-remoto.py estado
 python3 cliente-remoto.py perfil reconocimiento
 python3 cliente-remoto.py monitor on
 python3 cliente-remoto.py subir registro-entorno-rf.csv
 python3 cliente-remoto.py bajar historial-redes.csv
 ```
+
+También puedes abrir la URL que muestra el servidor en el navegador del
+teléfono y usar los botones de acciones, o configurar a mano con
+`python3 cliente-remoto.py configurar <ip-de-la-pc> <token>`.
 
 Si el router le cambia la IP a la PC, el cliente lo nota al fallar la
 conexión, vuelve a buscar el panel por el beacon, actualiza su
