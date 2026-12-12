@@ -2938,6 +2938,101 @@ table{{border-collapse:collapse}}td,th{{padding:4px 12px;border-bottom:1px solid
                 lineas + [""] + resumen, ancho=ancho + 4)
 
 
+def gemelo_digital_entorno(cfg):
+    """Gemelo digital RF: línea base del entorno + anomalías.
+
+    Línea base por frecuencia (mediana de pico, sesiones, horas activas)
+    desde el registro; anomalías = último barrido contra la base.
+    Guarda capturas/gemelo-entorno.json.
+    """
+    import json as _json
+    filas = _filas_registro(cfg)
+    if not filas:
+        return ("Sin registro RF: corre el registro del entorno varias "
+                "veces (distintos horarios) y vuelve.")
+    por_freq, barridos = {}, {}
+    for fila in filas:
+        try:
+            freq = round(float(fila.get("pico_freq_mhz")
+                               or fila["freq_mhz"]), 2)
+            pico = float(fila["pico_db"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        entrada = por_freq.setdefault(freq, {"picos": [], "horas": set(),
+                                             "ultima_vez": ""})
+        entrada["picos"].append(pico)
+        if len(fila.get("fecha_hora", "")) >= 13:
+            entrada["horas"].add(fila["fecha_hora"][11:13])
+        entrada["ultima_vez"] = max(entrada["ultima_vez"],
+                                    fila.get("fecha_hora", ""))
+        barridos.setdefault(fila.get("sweep_id", "?"), {})[freq] = pico
+    picos_todos = sorted(p for e in por_freq.values() for p in e["picos"])
+    umbral = picos_todos[len(picos_todos) // 2] + 10
+    base = {}
+    for freq, e in por_freq.items():
+        valores = sorted(e["picos"])
+        mediana = valores[len(valores) // 2]
+        if mediana >= umbral or max(valores) >= umbral + 10:
+            base[str(freq)] = {
+                "freq_mhz": freq, "pico_mediano_db": round(mediana, 1),
+                "pico_max_db": round(max(valores), 1),
+                "mediciones": len(valores),
+                "horas_activas": sorted(e["horas"]),
+                "ultima_vez": e["ultima_vez"],
+                "servicio": servicio_rf(freq)}
+    ultimo_id = sorted(barridos)[-1] if barridos else None
+    # La línea base excluye el último barrido: así lo nuevo se ve nuevo.
+    if ultimo_id and len(barridos) > 1:
+        for freq in list(por_freq):
+            if freq in barridos[ultimo_id] \
+                    and len(por_freq[freq]["picos"]) == 1:
+                del por_freq[freq]
+                base.pop(str(freq), None)
+    anomalias = []
+    if ultimo_id and len(barridos) > 1:
+        for freq, pico in barridos[ultimo_id].items():
+            if pico < umbral:
+                continue
+            conocida = base.get(str(freq))
+            if conocida is None:
+                anomalias.append(f"NUEVA {freq:.2f} MHz ({pico:.0f} dB, "
+                                 f"{servicio_rf(freq)})")
+            elif pico - conocida["pico_mediano_db"] >= 12:
+                anomalias.append(
+                    f"SUBIÓ {freq:.2f} MHz: {pico:.0f} dB vs mediana "
+                    f"{conocida['pico_mediano_db']:.0f} dB "
+                    f"({servicio_rf(freq)})")
+        for freq_txt, conocida in base.items():
+            if float(freq_txt) not in barridos[ultimo_id] \
+                    and conocida["mediciones"] >= 3:
+                anomalias.append(
+                    f"DESAPARECIÓ {conocida['freq_mhz']:.2f} MHz "
+                    f"({conocida['servicio']}, vista "
+                    f"{conocida['mediciones']} veces)")
+    dispositivos = leer_dispositivos_rtl(cfg)
+    gemelo = {"generado": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+              "barridos": len(barridos), "umbral_db": round(umbral, 1),
+              "linea_base": base, "anomalias_ultimo_barrido": anomalias,
+              "dispositivos": len(dispositivos)}
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    destino = os.path.join(cfg["carpeta_capturas"], "gemelo-entorno.json")
+    with open(destino, "w", encoding="utf-8") as f:
+        _json.dump(gemelo, f, indent=2, ensure_ascii=False)
+    principales = sorted(base.values(),
+                         key=lambda e: -e["pico_mediano_db"])[:10]
+    lineas = [f"Barridos: {len(barridos)} · frecuencias en línea base: "
+              f"{len(base)} · dispositivos: {len(dispositivos)}", ""]
+    lineas += [f"{e['freq_mhz']:>9.2f} MHz  mediana "
+               f"{e['pico_mediano_db']:>5.1f} dB  x{e['mediciones']:<3} "
+               f"horas {','.join(e['horas_activas'][:6])}  {e['servicio']}"
+               for e in principales]
+    lineas += ["", "ANOMALÍAS (último barrido vs línea base):"]
+    lineas += [f"  ! {a}" for a in anomalias] or \
+        ["  sin anomalías: el entorno está como siempre"]
+    lineas += ["", f"Gemelo guardado: {destino}"]
+    return caja("GEMELO DIGITAL DEL ENTORNO RF", lineas)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2968,6 +3063,7 @@ def menu(cfg):
             " 38. Dashboard modo live (espectro + cascada en vivo)",
             " 39. Registrar dispositivos RTL (rtl_433)  40. Registro NFC",
             " 41. Mapa de señales del entorno",
+            " 42. Gemelo digital RF (línea base + anomalías)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3080,6 +3176,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "42":
+                print(gemelo_digital_entorno(cfg))
             elif op == "41":
                 print(mapa_senales_entorno(cfg))
             elif op == "40":
@@ -3336,6 +3434,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "gemelo":
+            print(gemelo_digital_entorno(cfg))
+            return 0
         if cmd == "mapa":
             print(mapa_senales_entorno(cfg))
             return 0

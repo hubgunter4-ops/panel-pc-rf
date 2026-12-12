@@ -215,6 +215,7 @@ ACCIONES = {
     "dispositivos": lambda p: panel.mostrar_dispositivos_rtl(cfg),
     "nfc": lambda p: panel.mostrar_registro_nfc(cfg),
     "mapa": lambda p: panel.mapa_senales_entorno(cfg),
+    "gemelo": lambda p: panel.gemelo_digital_entorno(cfg),
     "informe": lambda p: accion_informe(),
 }
 
