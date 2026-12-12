@@ -132,6 +132,39 @@ informe, más subida/bajada de CSV a `panel/capturas/`. Token obligatorio en
 cada petición y registro de acciones en `capturas/remoto.log`. Solo red
 local: no lo expongas a internet.
 
+## Modos visuales RTL y entorno
+
+Todos se abren desde el menú clásico, la TUI (teclas entre paréntesis),
+la línea de comandos o el control remoto. Los que miden necesitan el
+dongle conectado; los que leen registros (mapa, gemelo, calor, radar,
+ocupación, NFC) funcionan con los CSV ya guardados.
+
+| Modo | Menú | TUI | Comando | Remoto |
+|---|---|---|---|---|
+| Frecuencias del entorno | 34 | `f` | `python3 main.py frecuencias` | acción `frecuencias` |
+| Calibración RTL (PPM) | 35 | `k` | `python3 main.py calibracion` | acción `calibracion` |
+| Sintonizador por frecuencia | 36 | `s` | `python3 main.py sintonizar [MHz]` | acción `sintonizar` |
+| Visuales RTL (submenú) | 37 | `v` | `python3 main.py visual <nombre>` | — |
+| Dashboard modo live | 38 | `l` | `python3 main.py live` | — |
+| Registrar dispositivos RTL | 39 | — | `python3 main.py dispositivos registrar [seg]` | acción `dispositivos` (listado) |
+| Registro NFC (vía teléfono) | 40 | — | `python3 main.py nfc` | acción `nfc` |
+| Mapa de señales del entorno | 41 | — | `python3 main.py mapa` | acción `mapa` |
+| Gemelo digital RF | 42 | — | `python3 main.py gemelo` | acción `gemelo` |
+
+Las visuales del submenú 37 (o `visual <nombre> [MHz]`):
+
+- `cascada`: cascada en color con max-hold por banda.
+- `calor`: mapa de calor banda × hora desde el registro RF.
+- `constelacion`: nube IQ de una frecuencia (número del listado o MHz).
+- `radar`: frecuencias recibidas en círculo log 24–1766 MHz.
+- `ocupacion`: barras de ocupación por servicio.
+- `smeter`: medidor de señal en vivo para orientar la antena.
+- `adsb`: mapa ASCII de aviones (lee el `aircraft.json` de dump1090).
+
+En el dashboard live, `b` cambia de banda (FM/433/868/915/GSM) y `q` sale.
+El mapa genera además `capturas/mapa-senales.html` y el gemelo guarda
+`capturas/gemelo-entorno.json` con la línea base y las anomalías.
+
 ## Requisitos
 
 - Python 3 (solo biblioteca estándar).
