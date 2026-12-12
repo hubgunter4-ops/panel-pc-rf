@@ -15,8 +15,11 @@ panel-pc-rf/
 ├── main.py                  punto de entrada: crea carpetas y ejecuta el panel
 ├── panel/
 │   ├── panel-pc.py          el panel completo (TUI + menú clásico + perfiles)
+│   ├── remoto.py            servidor de control remoto para Android
 │   ├── panel-pc-config.json configuración y perfiles (se genera al primer uso)
 │   └── capturas/            salidas, historiales e informes (se genera sola)
+├── termux/
+│   └── cliente-remoto.py    cliente Android/Termux del control remoto
 └── docs/
     ├── GUIA-KALI-USB-HP205.md   Kali en USB sin tocar Windows, fases 0-7
     └── PRIMERA-NOCHE-HP205.md   secuencia de la primera noche con el panel
@@ -52,6 +55,32 @@ Teclas en la TUI: `q` salir · `1-4` perfiles · `i` instalar · `d` drivers ·
   sincronización de CSV con el kit Termux.
 - Instalador de herramientas para Kali y Ubuntu que detecta la distro y
   escribe la blacklist del driver DVB (`dvb_usb_rtl28xxu`) para el dongle.
+
+## Control remoto desde Android
+
+En la PC:
+
+```bash
+python3 main.py servidor
+```
+
+Muestra la URL local y el token. Desde el teléfono, en la misma red WiFi,
+abre esa URL en el navegador (botones de acciones) o usa el cliente Termux:
+
+```bash
+python3 cliente-remoto.py configurar <ip-de-la-pc> <token>
+python3 cliente-remoto.py estado
+python3 cliente-remoto.py perfil reconocimiento
+python3 cliente-remoto.py monitor on
+python3 cliente-remoto.py subir registro-entorno-rf.csv
+python3 cliente-remoto.py bajar historial-redes.csv
+```
+
+Acciones permitidas (lista blanca, sin shell libre): estado, drivers,
+perfiles, perfil, monitor on/off, escáner WiFi, espectro, historial e
+informe, más subida/bajada de CSV a `panel/capturas/`. Token obligatorio en
+cada petición y registro de acciones en `capturas/remoto.log`. Solo red
+local: no lo expongas a internet.
 
 ## Requisitos
 

@@ -15,6 +15,7 @@ Uso:
   python3 main.py perfiles     lista los perfiles automáticos
   python3 main.py perfil <nombre> [--si]
   python3 main.py probar       autoprueba sin hardware
+  python3 main.py servidor     control remoto desde Android (red local)
 
 Todo se usa solo en redes y dispositivos propios o con permiso explícito.
 """
@@ -26,6 +27,7 @@ import sys
 BASE = os.path.dirname(os.path.abspath(__file__))
 PANEL_DIR = os.path.join(BASE, "panel")
 PANEL_SCRIPT = os.path.join(PANEL_DIR, "panel-pc.py")
+REMOTO_SCRIPT = os.path.join(PANEL_DIR, "remoto.py")
 
 
 def preparar_carpetas():
@@ -36,6 +38,10 @@ def preparar_carpetas():
 
 def main():
     preparar_carpetas()
+    if len(sys.argv) > 1 and sys.argv[1] == "servidor":
+        sys.argv = [REMOTO_SCRIPT] + sys.argv[2:]
+        runpy.run_path(REMOTO_SCRIPT, run_name="__main__")
+        return
     sys.argv = [PANEL_SCRIPT] + sys.argv[1:]
     runpy.run_path(PANEL_SCRIPT, run_name="__main__")
 
