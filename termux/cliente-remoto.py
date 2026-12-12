@@ -30,6 +30,8 @@ Uso:
   python3 cliente-remoto.py bajar historial-redes.csv
 
 La configuración queda en ~/.panel-remoto.json (host, puerto, token).
+Si la IP guardada deja de responder (el router le dio otra a la PC),
+el cliente vuelve a buscar el panel por el beacon y reintenta solo.
 Solo biblioteca estándar.
 """
 
@@ -86,7 +88,12 @@ def cargar_cfg():
         return {}
 
 
-def pedir(cfg, ruta, datos=None, crudo=None):
+def guardar_cfg(cfg):
+    with open(RUTA_CFG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f)
+
+
+def pedir(cfg, ruta, datos=None, crudo=None, _reintento=True):
     url = f"http://{cfg['host']}:{cfg.get('puerto', 8765)}{ruta}"
     req = urllib.request.Request(url)
     req.add_header("X-Token", cfg.get("token", ""))
@@ -101,6 +108,21 @@ def pedir(cfg, ruta, datos=None, crudo=None):
     except urllib.error.HTTPError as e:
         return e.code, e.read()
     except OSError as e:
+        # La IP guardada puede estar vieja (DHCP): rebuscar por el
+        # beacon y reintentar una vez con la dirección actual.
+        if _reintento:
+            print(f"[!] Sin conexión con {url}; buscando el panel "
+                  "en la red local…")
+            paneles = buscar_panel(segundos=5)
+            if paneles:
+                ip, puerto, equipo = paneles[0]
+                if ip != cfg.get("host") or puerto != cfg.get("puerto", 8765):
+                    print(f"    Panel encontrado: {equipo} en {ip}:{puerto} "
+                          "(actualizo la configuración)")
+                    cfg["host"], cfg["puerto"] = ip, puerto
+                    if cfg.get("token"):
+                        guardar_cfg(cfg)
+                    return pedir(cfg, ruta, datos, crudo, _reintento=False)
         print(f"[!] Sin conexión con {url}: {e}")
         print("    ¿Está corriendo `python3 main.py servidor` en la PC "
               "y ambos en la misma red WiFi?")
@@ -138,16 +160,20 @@ def main(argv):
             return 2
         nombre = argv[3] if len(argv) > 3 else "android"
         cfg = cargar_cfg()
-        if not cfg.get("host"):
-            print("Buscando el panel en la red local…")
-            paneles = buscar_panel()
-            if not paneles:
-                print("No se encontró el panel; revisa la WiFi y que el "
-                      "servidor esté corriendo.")
-                return 1
+        # Buscar siempre primero: una IP guardada puede estar vieja.
+        print("Buscando el panel en la red local…")
+        paneles = buscar_panel()
+        if paneles:
             ip, puerto, equipo = paneles[0]
             print(f"Panel encontrado: {equipo} en {ip}:{puerto}")
             cfg = {"host": ip, "puerto": puerto}
+        elif not cfg.get("host"):
+            print("No se encontró el panel; revisa la WiFi y que el "
+                  "servidor esté corriendo.")
+            return 1
+        else:
+            print(f"No respondió el beacon; pruebo la dirección "
+                  f"guardada {cfg['host']}:{cfg.get('puerto', 8765)}")
         cfg["nombre"] = nombre
         codigo, cuerpo = pedir(cfg, "/api/emparejar",
                                {"codigo": argv[2], "nombre": nombre})
@@ -155,18 +181,17 @@ def main(argv):
             print(cuerpo.decode("utf-8", "ignore"))
             return 1
         cfg["token"] = json.loads(cuerpo)["token"]
-        with open(RUTA_CFG, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
+        guardar_cfg(cfg)
         print(f"Emparejado como {nombre}; configuración guardada.")
         return accion(cfg, "estado")
     if len(argv) > 1 and argv[1] == "configurar":
         if len(argv) < 4:
             print("Uso: cliente-remoto.py configurar <ip-de-la-pc> <token> [puerto]")
             return 2
-        cfg = {"host": argv[2], "token": argv[3],
-               "puerto": int(argv[4]) if len(argv) > 4 else 8765}
-        with open(RUTA_CFG, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
+        cfg = cargar_cfg()
+        cfg.update({"host": argv[2], "token": argv[3],
+                    "puerto": int(argv[4]) if len(argv) > 4 else 8765})
+        guardar_cfg(cfg)
         print(f"Guardado en {RUTA_CFG}: {cfg['host']}:{cfg['puerto']}")
         return accion(cfg, "estado")
 

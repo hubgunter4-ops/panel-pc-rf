@@ -64,9 +64,14 @@ En la PC:
 python3 main.py servidor
 ```
 
-Muestra la URL local, el token y un código de emparejamiento de 6 dígitos.
-El servidor se anuncia solo en la red local (beacon UDP puerto 8766), así
-que desde Termux basta:
+Muestra la URL local, el token y un código de emparejamiento de 6 dígitos
+(válido 10 minutos; si caduca, reinicia el servidor para uno nuevo).
+El servidor se anuncia solo en la red local (beacon UDP puerto 8766).
+
+El cliente vive en `termux/cliente-remoto.py`. Para tenerlo en el teléfono,
+clona el repo en Termux o copia ese archivo suelto a tu carpeta de Termux
+(por ejemplo, descárgalo y luego `cp ~/storage/downloads/cliente-remoto.py .`
+tras `termux-setup-storage`). Ya con el cliente en Termux basta:
 
 ```bash
 python3 cliente-remoto.py emparejar <codigo> [nombre]
@@ -85,6 +90,10 @@ python3 cliente-remoto.py monitor on
 python3 cliente-remoto.py subir registro-entorno-rf.csv
 python3 cliente-remoto.py bajar historial-redes.csv
 ```
+
+Si el router le cambia la IP a la PC, el cliente lo nota al fallar la
+conexión, vuelve a buscar el panel por el beacon, actualiza su
+configuración y reintenta solo; no hay que re-emparejar.
 
 Acciones permitidas (lista blanca, sin shell libre): estado, drivers,
 perfiles, perfil, monitor on/off, escáner WiFi, espectro, historial e
