@@ -16,6 +16,7 @@ Uso:
   python3 main.py perfil <nombre> [--si]
   python3 main.py probar       autoprueba sin hardware
   python3 main.py servidor     control remoto desde Android (red local)
+  python3 main.py todo3d       live 3D + localhost 8770 en una terminal
 
 Todo se usa solo en redes y dispositivos propios o con permiso explícito.
 """

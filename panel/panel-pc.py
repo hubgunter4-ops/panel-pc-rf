@@ -3220,12 +3220,12 @@ def dashboard_live_3d(cfg):
     return curses.wrapper(principal)
 
 
-def servidor_web_3d(cfg, puerto=8770):
-    """Localhost con el visual 3D y listado live del registro continuo.
+def _crear_servidor_web_3d(cfg, puerto=8770):
+    """Crea (sin servir todavía) el localhost del visual 3D.
 
     http://127.0.0.1:8770/ — terreno 3D (canvas) desde
     capturas/live3d-registro.csv + frecuencias + dispositivos,
-    refresco cada 2 s. Ctrl+C para detener.
+    refresco cada 2 s.
     """
     import csv as _csv
     import json as _json
@@ -3275,7 +3275,7 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 <div class="kpi"><div class="n" id="k-pico">—</div><div class="e">PICO ACTUAL MHz</div></div>
 </div>
 <div class="rejilla"><div>
-<div class="panel"><h2>TERRENO ESPECTRAL 3D · profundidad tiempo · altura potencia</h2>
+<div class="panel"><h2>CONSTELACIÓN 3D DEL REGISTRO · arrastrar para rotar</h2>
 <canvas id="c" width="1100" height="400"></canvas></div>
 <div class="panel"><h2>LISTADO LIVE · REGISTRO CONTINUO</h2>
 <table id="capas"><tr><th>hora</th><th>banda</th><th>pico MHz</th><th>dB</th><th>media</th></tr></table></div>
@@ -3288,6 +3288,49 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 </div></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
+// Constelación 3D del registro: arrastrar para rotar
+let rotX=-0.4,rotY=0.6,arrastrando=false,px=0,py=0,puntos3d=[];
+const lienzo=document.getElementById('c');
+lienzo.addEventListener('pointerdown',e=>{arrastrando=true;px=e.clientX;py=e.clientY;});
+window.addEventListener('pointerup',()=>arrastrando=false);
+window.addEventListener('pointermove',e=>{if(!arrastrando)return;
+  rotY+=(e.clientX-px)*0.01;rotX+=(e.clientY-py)*0.01;px=e.clientX;py=e.clientY;});
+function proyectar(p,W,H){
+  const cy=Math.cos(rotY),sy=Math.sin(rotY),cx=Math.cos(rotX),sx=Math.sin(rotX);
+  let x=p.x*cy-p.z*sy,z=p.x*sy+p.z*cy,y=p.y*cx-z*sx;z=p.y*sx+z*cx;
+  const esc=340/(340+z);return[W/2+x*esc,H/2+y*esc,esc];}
+function dibujarConstelacion(d){
+  const ctx=lienzo.getContext('2d'),W=1100,H=400;ctx.clearRect(0,0,W,H);
+  puntos3d=[];
+  d.frecuencias.forEach((f,i)=>{
+    const a=(Math.log10(Math.max(24,f.freq_mhz))-Math.log10(24))/
+      (Math.log10(1766)-Math.log10(24))*Math.PI*2;
+    const rad=60+Math.min(1,f.pico_db/70)*190;
+    puntos3d.push({x:Math.cos(a)*rad,y:-f.pico_db*1.6+60,
+      z:Math.sin(a)*rad,etiqueta:f.freq_mhz.toFixed(1),
+      color:'#ffb454',r:3+f.pico_db/18});});
+  d.capas.slice(-40).forEach((c,i)=>{
+    puntos3d.push({x:-420+i*21,y:120-(parseFloat(c.pico_db)||0)*2.2,
+      z:-140+i*7,etiqueta:'',color:'#39e6c3',r:2.5});});
+  d.dispositivos.forEach((x,i)=>{
+    puntos3d.push({x:-300+i*70,y:150,z:180,etiqueta:x.modelo,
+      color:'#c792ff',r:5});});
+  const proj=puntos3d.map(p=>proyectar(p,W,H));
+  ctx.strokeStyle='rgba(57,230,195,0.25)';
+  for(let i=0;i<puntos3d.length;i++)for(let j=i+1;j<puntos3d.length;j++){
+    const dx=puntos3d[i].x-puntos3d[j].x,dy=puntos3d[i].y-puntos3d[j].y,
+          dz=puntos3d[i].z-puntos3d[j].z;
+    if(dx*dx+dy*dy+dz*dz<16000){ctx.beginPath();
+      ctx.moveTo(proj[i][0],proj[i][1]);ctx.lineTo(proj[j][0],proj[j][1]);
+      ctx.stroke();}}
+  puntos3d.forEach((p,i)=>{const[x,y,esc]=proj[i];
+    ctx.fillStyle=p.color;ctx.shadowColor=p.color;ctx.shadowBlur=12;
+    ctx.beginPath();ctx.arc(x,y,p.r*esc,0,7);ctx.fill();ctx.shadowBlur=0;
+    if(p.etiqueta){ctx.fillStyle='#d7e3f4';ctx.font='10px monospace';
+      ctx.fillText(p.etiqueta,x+7,y-5);}});
+  ctx.fillStyle='#7f96ad';ctx.font='11px monospace';
+  ctx.fillText('constelación del registro · arrastrar para rotar · ámbar frecuencias · cian capas live · violeta dispositivos',40,24);
+}
 async function refrescar(){
   const d=await(await fetch('/api/datos')).json();
   document.getElementById('reloj').textContent=new Date().toLocaleTimeString();
@@ -3296,17 +3339,7 @@ async function refrescar(){
   document.getElementById('k-disp').textContent=d.dispositivos.length;
   const ult=d.capas[d.capas.length-1];
   document.getElementById('k-pico').textContent=ult?ult.pico_freq_mhz:'—';
-  const ctx=document.getElementById('c').getContext('2d');
-  const W=1100,H=400;ctx.clearRect(0,0,W,H);
-  ctx.strokeStyle='#14202e';for(let i=0;i<8;i++){ctx.beginPath();
-    ctx.moveTo(40,H-40-i*44);ctx.lineTo(W-20,H-40-i*44);ctx.stroke();}
-  d.capas.slice(-40).forEach((capa,i)=>{
-    const x=60+i*24,prof=i*5;
-    const altura=Math.max(4,Math.min(290,(parseFloat(capa.pico_db)||0)*4));
-    ctx.fillStyle=i%5?'#ffb454':'#39e6c3';
-    ctx.fillRect(x,H-40-prof-altura,15,altura);
-    ctx.fillStyle='#d7e3f4';ctx.font='10px monospace';
-    if(i%4===0)ctx.fillText(capa.pico_freq_mhz,x-8,H-22-prof);});
+  dibujarConstelacion(d);
   const r=document.getElementById('radar').getContext('2d');
   r.clearRect(0,0,420,300);r.strokeStyle='#1d2b3a';
   [40,80,120].forEach(rad=>{r.beginPath();r.arc(210,150,rad,0,7);r.stroke();});
@@ -3351,15 +3384,69 @@ refrescar();setInterval(refrescar,2000);
         def log_message(self, *args):
             pass
 
-    servidor = ThreadingHTTPServer(("127.0.0.1", puerto), Manejador)
+    return ThreadingHTTPServer(("127.0.0.1", puerto), Manejador)
+
+
+def servidor_web_3d(cfg, puerto=8770):
+    """Sirve solo el localhost 3D (Ctrl+C para detener).
+
+    Para medir y ver a la vez sin dos terminales usa todo_3d()
+    (menú 46 / `python3 main.py todo3d`).
+    """
+    servidor = _crear_servidor_web_3d(cfg, puerto)
     print(f"Visual 3D en http://127.0.0.1:{puerto}/  (Ctrl+C para detener)")
     print("Deja el live 3D (menú 43) corriendo en otra terminal para "
-          "alimentar el registro continuo.")
+          "alimentar el registro continuo, o usa el menú 46 (todo3d) "
+          "para hacerlo todo en una sola terminal.")
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
-        servidor.shutdown()
+        pass
+    finally:
+        servidor.server_close()
     return 0
+
+
+def todo_3d(cfg, puerto=8770, abrir_navegador=True):
+    """Live 3D + localhost 3D en UNA sola terminal, en el orden correcto.
+
+    1. Levanta el servidor web en un hilo (127.0.0.1:puerto).
+    2. Abre esa dirección en el navegador (si se puede).
+    3. Corre el live 3D en esta terminal, que alimenta el registro
+       continuo que la página muestra.
+    Al salir con q se apaga también el servidor. Si el puerto ya está
+    ocupado (web3d ya corriendo en otra terminal), se reutiliza ese
+    servidor y solo se corre el live 3D.
+    """
+    import threading
+    import webbrowser
+    servidor = None
+    try:
+        servidor = _crear_servidor_web_3d(cfg, puerto)
+    except OSError:
+        print(f"El puerto {puerto} ya está en uso: reutilizo el servidor "
+              "web3d que ya corre y solo arranco el live 3D.")
+    if servidor is not None:
+        threading.Thread(target=servidor.serve_forever,
+                         daemon=True).start()
+    url = f"http://127.0.0.1:{puerto}/"
+    print(f"1) Servidor 3D listo en {url}")
+    if abrir_navegador:
+        print("2) Abriendo el navegador… (si no abre, entra tú a esa "
+              "dirección)")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    print("3) Live 3D midiendo en esta terminal: b cambia banda, q sale "
+          "y apaga todo.")
+    time.sleep(1)
+    try:
+        return dashboard_live_3d(cfg)
+    finally:
+        if servidor is not None:
+            servidor.shutdown()
+            servidor.server_close()
 
 
 def lanzar_sdrangel(cfg, log=print):
@@ -3423,6 +3510,7 @@ def menu(cfg):
             " 43. Live 3D continuo (terreno espectral)",
             " 44. Localhost visual 3D + listado live (127.0.0.1:8770)",
             " 45. Lanzar SDRangel (gráfico, usa el dongle)",
+            " 46. TODO 3D en una terminal (mide + sirve + abre navegador)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3535,6 +3623,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "46":
+                todo_3d(cfg)
             elif op == "45":
                 print(lanzar_sdrangel(cfg, log))
             elif op == "44":
@@ -3779,6 +3869,22 @@ def probar():
               and _geo["capas"] <= 6
               and _geo["base_y"] - (_geo["capas"] - 1)
               - _geo["altura_max"] >= 2)
+    # todo3d: el servidor web se crea y responde sin terminal extra
+    _srv = _crear_servidor_web_3d(cfg, puerto=0)
+    import threading as _th
+    import urllib.request as _url
+    _th.Thread(target=_srv.serve_forever, daemon=True).start()
+    try:
+        with _url.urlopen(
+                f"http://127.0.0.1:{_srv.server_address[1]}/api/datos",
+                timeout=5) as _r:
+            _datos = json.loads(_r.read().decode())
+        check("todo3d: servidor 3D en hilo responde /api/datos",
+              isinstance(_datos.get("capas"), list)
+              and callable(todo_3d))
+    finally:
+        _srv.shutdown()
+        _srv.server_close()
     check("registro: NFC y dispositivos degradan sin datos",
           isinstance(mostrar_registro_nfc(cfg), str)
           and isinstance(mostrar_dispositivos_rtl(cfg), str))
@@ -3815,6 +3921,8 @@ def main(argv):
         if cmd == "sdrangel":
             print(lanzar_sdrangel(cfg))
             return 0
+        if cmd == "todo3d":
+            return todo_3d(cfg)
         if cmd == "web3d":
             return servidor_web_3d(cfg)
         if cmd == "live3d":

@@ -153,6 +153,16 @@ ocupación, NFC) funcionan con los CSV ya guardados.
 | Live 3D continuo | 43 | `g` | `python3 main.py live3d` | — |
 | Localhost visual 3D + listado live | 44 | — | `python3 main.py web3d` | — |
 | Lanzar SDRangel | 45 | — | `python3 main.py sdrangel` | — |
+| TODO 3D en una terminal | 46 | — | `python3 main.py todo3d` | — |
+
+**Para ver el 3D sin pelear con el orden, usa `python3 main.py todo3d`**
+(o el menú 46): levanta el servidor en `http://127.0.0.1:8770/`, abre el
+navegador y corre el live 3D que alimenta el registro, todo desde una sola
+terminal. Con `q` se apaga todo. Las opciones 43 (`live3d`, solo medir) y
+44 (`web3d`, solo servir) siguen existiendo por separado; el 127.0.0.1 no
+se «inicia», es la dirección que se abre en el navegador cuando el servidor
+ya corre. El comando `servidor` es otra cosa: el control remoto desde
+Android (puerto 8765), no hace falta para el 3D.
 
 Las visuales del submenú 37 (o `visual <nombre> [MHz]`):
 
