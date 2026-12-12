@@ -3267,7 +3267,19 @@ def _crear_servidor_web_3d(cfg, puerto=8770):
                     "fuerza": round(n / max(conteo[a], conteo[b]), 2),
                     "juntos": n})
         correlaciones.sort(key=lambda c: -c["fuerza"])
+        aviones = []
+        import glob as _glob
+        for ruta_json in _glob.glob("/run/dump1090*/aircraft.json") + \
+                _glob.glob("/tmp/dump1090*/aircraft.json"):
+            try:
+                with open(ruta_json, encoding="utf-8") as f:
+                    aviones = _json.load(f).get("aircraft", [])
+                if aviones:
+                    break
+            except (OSError, ValueError):
+                continue
         return {
+            "aviones": aviones,
             "capas": capas,
             "frecuencias": frecuencias_entorno(cfg, limite=20),
             "dispositivos": list(leer_dispositivos_rtl(cfg).values()),
@@ -3316,6 +3328,11 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 <div class="panel"><h2>6 · CORRELACIONES DEL REGISTRO</h2>
 <table id="corr"><tr><th>frecuencia A</th><th>frecuencia B</th><th>fuerza</th><th>juntos</th></tr></table></div>
 </div></div>
+<div class="rejilla"><div class="panel"><h2>7 · ESPECTRO + CASCADA</h2>
+<canvas id="espectro" width="1100" height="300"></canvas></div>
+<div class="panel"><h2>8 · MAPA ADS-B · AVIONES</h2>
+<canvas id="adsb" width="640" height="300"></canvas>
+<ul id="aviones"></ul></div></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
 const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
@@ -3430,6 +3447,42 @@ async function refrescar(){
   document.getElementById('freq').innerHTML=
    '<tr><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
    d.frecuencias.map(f=>`<tr><td class="id">${f.freq_mhz.toFixed(2)}</td><td>${f.pico_db.toFixed(1)}</td><td>${f.servicio}</td></tr>`).join('');
+  // 7 espectro + cascada desde frecuencias y capas
+  const e=document.getElementById('espectro').getContext('2d');
+  e.clearRect(0,0,1100,300);e.strokeStyle='#14202e';
+  for(let i=0;i<5;i++){e.beginPath();e.moveTo(40,20+i*28);
+    e.lineTo(1080,20+i*28);e.stroke();}
+  const fs=[...d.frecuencias].sort((a,b)=>a.freq_mhz-b.freq_mhz);
+  if(fs.length){const lo=Math.log10(24),hi=Math.log10(1766);
+    e.strokeStyle='#ffb454';e.lineWidth=2;e.beginPath();
+    fs.forEach((f,i)=>{const x=40+(Math.log10(Math.max(24,f.freq_mhz))-lo)/(hi-lo)*1020;
+      const y=140-Math.min(120,f.pico_db*1.6);
+      i?e.lineTo(x,y):e.moveTo(x,y);
+      e.fillStyle=colorServicio(f.servicio);e.fillRect(x-2,y,4,140-y);});
+    e.stroke();e.lineWidth=1;}
+  d.capas.slice(-24).forEach((c,i)=>{
+    const x=40+((Math.log10(Math.max(24,parseFloat(c.pico_freq_mhz)||24))-Math.log10(24))/(Math.log10(1766)-Math.log10(24)))*1020;
+    const fuerza=Math.min(1,(parseFloat(c.pico_db)||0)/70);
+    e.fillStyle=`hsl(${240-fuerza*240},95%,${25+fuerza*35}%)`;
+    e.fillRect(x-14,150+i*6,28,5);});
+  e.fillStyle='#7f96ad';e.font='10px monospace';
+  e.fillText('espectro por frecuencia (arriba) · cascada de capas live (abajo)',40,296);
+  // 8 mapa ADS-B
+  const m=document.getElementById('adsb').getContext('2d');
+  m.clearRect(0,0,640,300);m.strokeStyle='#14202e';
+  for(let i=0;i<6;i++){m.beginPath();m.moveTo(i*128,0);m.lineTo(i*128,300);m.stroke();
+    m.beginPath();m.moveTo(0,i*60);m.lineTo(640,i*60);m.stroke();}
+  const conPos=(d.aviones||[]).filter(a=>a.lat&&a.lon);
+  if(conPos.length){const lat0=conPos.reduce((s,a)=>s+a.lat,0)/conPos.length;
+    const lon0=conPos.reduce((s,a)=>s+a.lon,0)/conPos.length;
+    conPos.forEach(a=>{const x=320+(a.lon-lon0)*900,y=150-(a.lat-lat0)*900;
+      m.fillStyle='#6bb8ff';m.font='16px monospace';m.fillText('✈',x-8,y+5);
+      m.fillStyle='#d7e3f4';m.font='10px monospace';
+      m.fillText(`ICAO:${a.hex||'?'} ${a.alt_baro||'?'}ft`,x+10,y);});}
+  else{m.fillStyle='#7f96ad';m.font='12px monospace';
+    m.fillText('sin aviones: arranca dump1090 (menú 19)',150,150);}
+  document.getElementById('aviones').innerHTML=
+   conPos.slice(0,8).map(a=>`<li>✈ <span class="id">${a.hex||'?'}</span> ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt</li>`).join('');
   document.getElementById('corr').innerHTML=
    '<tr><th>frecuencia A</th><th>frecuencia B</th><th>fuerza</th><th>juntos</th></tr>'+
    (d.correlaciones||[]).slice(0,12).map(c=>`<tr><td class="id">${c.a.toFixed(2)}</td><td class="id">${c.b.toFixed(2)}</td><td>${c.fuerza.toFixed(2)}</td><td>${c.juntos}</td></tr>`).join('');
