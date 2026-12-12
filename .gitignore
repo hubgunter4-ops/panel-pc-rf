@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+panel/capturas/
+panel/panel-pc-config.json
+panel/ppm.txt

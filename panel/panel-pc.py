@@ -1,0 +1,1951 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+panel-pc.py v2 — Panel multimodal tipo btop para la HP 205 (Kali/Ubuntu)
+
+Interfaz de terminal multipanel en vivo (curses, sin dependencias):
+  CPU por núcleo con gráfica · memoria · discos · red · procesos
+  WiFi RT3290 con comprobador de driver · SDR RTL2832 con comprobador
+  de driver · Bluetooth · herramientas · perfiles automáticos
+
+Además:
+  * Instalador de herramientas para Kali y Ubuntu (detecta la distro)
+  * Comprobadores de driver por panel, con arreglo guiado
+  * Perfiles de ejecución automática con parámetros preestablecidos
+    (panel-pc-config.json), integrando WiFi + SDR
+
+Uso:
+  python3 panel-pc.py              interfaz multipanel (TUI)
+  python3 panel-pc.py menu         menú ASCII clásico
+  python3 panel-pc.py estado       foto del hardware y herramientas
+  python3 panel-pc.py drivers      comprobadores de driver por panel
+  python3 panel-pc.py instalar [--si]   instala herramientas (apt)
+  python3 panel-pc.py perfiles     lista los perfiles automáticos
+  python3 panel-pc.py perfil <nombre> [--si]
+  python3 panel-pc.py probar       autoprueba sin hardware
+
+Teclas en la TUI: q salir · 1-4 perfiles · i instalar · d drivers
+                  m monitor on/off · e espectro SDR · r refrescar
+
+Todo se usa solo en redes y dispositivos propios o con permiso explícito.
+"""
+
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE, "panel-pc-config.json")
+LOG_DIR = os.path.join(BASE, "capturas")
+
+CONFIG_DEFECTO = {
+    "interfaz_wifi": "wlan0",
+    "interfaz_monitor": "wlan0mon",
+    "carpeta_capturas": LOG_DIR,
+    "ppm": None,
+    "rtl_tcp_host": "127.0.0.1",
+    "rtl_tcp_puerto": 1234,
+    "limpiar_pantalla": True,   # el menú se pinta una vez, sin apilar copias
+    "ssid_portal": "WiFi-Gratis",       # SSID del Evil Portal / Karma
+    "freq_fm_mhz": 98.5,               # emisora para escucha FM
+    "carpeta_kit_termux": "",          # carpeta del kit RTL (sincronizar)
+    "notificaciones": {"telegram_token": None, "telegram_chat": None,
+                       "ntfy_tema": None},
+    "programados": [],  # [{"perfil": "vigilancia", "cada_minutos": 60},
+                        #  {"perfil": "entorno_rf", "hora": "23:00"}]
+    "perfiles": {
+        "reconocimiento": {
+            "descripcion": "Foto rápida: escáner WiFi + espectro SDR + registro corto",
+            "pasos": [
+                {"tipo": "wifi_escaneo", "segundos": 60},
+                {"tipo": "sdr_espectro", "banda": "fm"},
+                {"tipo": "sdr_espectro", "banda": "915"},
+                {"tipo": "sdr_registro", "perfil": "rapido"},
+            ],
+        },
+        "auditoria_propia": {
+            "descripcion": "Auditoría de tu red: monitor, WPS, PMKID, ARP",
+            "pasos": [
+                {"tipo": "wifi_monitor", "accion": "on"},
+                {"tipo": "wifi_wps", "segundos": 30},
+                {"tipo": "wifi_pmkid", "segundos": 60},
+                {"tipo": "wifi_arp"},
+                {"tipo": "wifi_monitor", "accion": "off"},
+            ],
+        },
+        "entorno_rf": {
+            "descripcion": "Entorno de radio: registro completo + exposición + espectro 433",
+            "pasos": [
+                {"tipo": "sdr_registro", "perfil": "completo"},
+                {"tipo": "sdr_exposicion"},
+                {"tipo": "sdr_espectro", "banda": "433"},
+            ],
+        },
+        "vigilancia": {
+            "descripcion": "Vigilancia: detector de deauth + ELRS 915",
+            "pasos": [
+                {"tipo": "wifi_monitor", "accion": "on"},
+                {"tipo": "wifi_detector_deauth", "segundos": 120},
+                {"tipo": "sdr_elrs", "segundos": 30},
+                {"tipo": "wifi_monitor", "accion": "off"},
+            ],
+        },
+    },
+}
+
+BANDAS_SDR = {
+    "fm":  (88e6, 108e6, "FM comercial"),
+    "433": (430e6, 440e6, "70 cm / ISM 433"),
+    "868": (863e6, 870e6, "ISM 868"),
+    "915": (902e6, 928e6, "ISM 915 (ELRS/Crossfire MX)"),
+    "gsm": (869e6, 960e6, "GSM 850/900 bajada"),
+}
+
+HERRAMIENTAS = ["iw", "airmon-ng", "airodump-ng", "aireplay-ng", "mdk4",
+                "wash", "hcxdumptool", "kismet", "bettercap", "arp-scan",
+                "tshark", "rtl_test", "rtl_power", "rtl_tcp", "rtl_sdr",
+                "lsusb", "lspci", "bluetoothctl"]
+
+# Paquetes apt por distro. En Ubuntu algunos viven en universe; kismet no
+# está en los repos oficiales de Ubuntu (repo propio), queda opcional.
+PAQUETES = {
+    "kali": ["aircrack-ng", "mdk4", "reaver", "hcxdumptool", "hcxtools",
+             "kismet", "bettercap", "arp-scan", "tshark", "rtl-sdr",
+             "rtl-433", "dump1090-mutability", "alsa-utils",
+             "iw", "usbutils", "pciutils", "bluez"],
+    "ubuntu": ["aircrack-ng", "mdk4", "reaver", "hcxdumptool", "hcxtools",
+               "bettercap", "arp-scan", "tshark", "rtl-sdr",
+               "rtl-433", "dump1090-mutability", "alsa-utils",
+               "iw", "usbutils", "pciutils", "bluez"],
+    "debian": ["aircrack-ng", "mdk4", "reaver", "hcxdumptool", "hcxtools",
+               "bettercap", "arp-scan", "tshark", "rtl-sdr",
+               "rtl-433", "dump1090-mutability", "alsa-utils",
+               "iw", "usbutils", "pciutils", "bluez"],
+}
+
+
+# ---------------------------------------------------------------- utilidades
+
+def cargar_config():
+    cfg = json.loads(json.dumps(CONFIG_DEFECTO))
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                guardada = json.load(f)
+            for k, v in guardada.items():
+                if k == "perfiles" and isinstance(v, dict):
+                    cfg["perfiles"].update(v)
+                else:
+                    cfg[k] = v
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[!] Config ilegible ({e}); uso valores por defecto.")
+    return cfg
+
+
+def guardar_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+def correr(cmd, timeout=15):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e)
+
+
+def caja(titulo, lineas, ancho=72):
+    borde = "+" + "-" * (ancho - 2) + "+"
+    out = [borde, f"| {titulo:<{ancho - 4}} |", borde]
+    for ln in lineas:
+        out.append(f"| {ln[:ancho - 4]:<{ancho - 4}} |")
+    out.append(borde)
+    return "\n".join(out)
+
+
+def barra(valor, maximo, ancho=30):
+    if maximo <= 0:
+        maximo = 1
+    lleno = max(0, min(ancho, int(ancho * valor / maximo)))
+    return "[" + "#" * lleno + "." * (ancho - lleno) + "]"
+
+
+def limpiar_pantalla():
+    """Borra la terminal y vuelve arriba: el menú se pinta una sola vez
+    en vez de apilar una copia tras otra al hacer scroll."""
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
+def detectar_distro():
+    """Devuelve (id, nombre) desde /etc/os-release."""
+    datos = {}
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for ln in f:
+                if "=" in ln:
+                    k, v = ln.strip().split("=", 1)
+                    datos[k] = v.strip('"')
+    except OSError:
+        pass
+    return datos.get("ID", "desconocida").lower(), datos.get(
+        "PRETTY_NAME", "desconocida")
+
+
+# ---------------------------------------------------------------- detección
+
+def detectar_wifi(cfg):
+    info = {"chip": "no detectado", "interfaz": cfg["interfaz_wifi"],
+            "monitor": False, "presente": False}
+    if shutil.which("lspci"):
+        _, out = correr(["lspci"])
+        for ln in out.splitlines():
+            if re.search(r"network|wireless", ln, re.I):
+                info["chip"] = ln.split(": ", 1)[-1].strip()
+                info["presente"] = True
+    if shutil.which("iw"):
+        _, out = correr(["iw", "dev"])
+        if cfg["interfaz_monitor"] in out:
+            info["monitor"] = True
+            info["presente"] = True
+        elif cfg["interfaz_wifi"] in out:
+            info["presente"] = True
+    return info
+
+
+def detectar_sdr(cfg):
+    info = {"dongle": False, "usb_id": None, "rtl_tcp": False}
+    if shutil.which("lsusb"):
+        _, out = correr(["lsusb"])
+        m = re.search(r"0bda:(2838|2832)", out)
+        if m:
+            info["dongle"] = True
+            info["usb_id"] = "0bda:" + m.group(1)
+    try:
+        with socket.create_connection(
+                (cfg["rtl_tcp_host"], cfg["rtl_tcp_puerto"]), timeout=1):
+            info["rtl_tcp"] = True
+    except OSError:
+        pass
+    return info
+
+
+def estado(cfg):
+    wifi = detectar_wifi(cfg)
+    sdr = detectar_sdr(cfg)
+    distro_id, distro_nombre = detectar_distro()
+    lineas = [
+        f"Sistema: {distro_nombre}",
+        f"WiFi   : {wifi['chip']}",
+        f"         interfaz {wifi['interfaz']}"
+        + ("  [MODO MONITOR ACTIVO]" if wifi["monitor"] else "  [modo normal]"),
+        f"SDR    : dongle RTL2832 "
+        + (f"detectado ({sdr['usb_id']})" if sdr["dongle"] else "NO detectado por USB"),
+        f"         rtl_tcp {cfg['rtl_tcp_host']}:{cfg['rtl_tcp_puerto']} "
+        + ("respondiendo" if sdr["rtl_tcp"] else "sin respuesta"),
+        f"PPM    : {cfg['ppm'] if cfg['ppm'] is not None else 'sin calibrar'}",
+        "",
+        "Herramientas:",
+    ]
+    fila = []
+    for h in HERRAMIENTAS:
+        fila.append(f"{'[x]' if shutil.which(h) else '[ ]'} {h}")
+        if len(fila) == 3:
+            lineas.append("  " + "   ".join(f"{c:<22}" for c in fila))
+            fila = []
+    if fila:
+        lineas.append("  " + "   ".join(f"{c:<22}" for c in fila))
+    print(caja("ESTADO DEL EQUIPO — HP 205 + RTL2832", lineas))
+    return wifi, sdr
+
+
+# ------------------------------------------------------- comprobadores driver
+# Cada comprobador devuelve lista de (estado, texto) con estado en
+# {"ok", "fallo", "aviso"} para pintarlo igual en TUI y en consola.
+
+def _modulo_cargado(nombre):
+    try:
+        with open("/proc/modules", encoding="utf-8") as f:
+            return any(ln.startswith(nombre + " ") for ln in f)
+    except OSError:
+        return False
+
+
+def comprobar_wifi(cfg):
+    res = []
+    wifi = detectar_wifi(cfg)
+    if wifi["presente"]:
+        res.append(("ok", f"chip: {wifi['chip']}"))
+    else:
+        res.append(("fallo", "chip WiFi no detectado (lspci)"))
+    if _modulo_cargado("rt2800pci"):
+        res.append(("ok", "driver rt2800pci cargado"))
+    elif wifi["presente"]:
+        res.append(("aviso", "rt2800pci no aparece en /proc/modules "
+                             "(¿otro driver? revisa con lspci -k)"))
+    if shutil.which("iw"):
+        _, out = correr(["iw", "list"])
+        if re.search(r"^\s*\*\s*monitor", out, re.M):
+            res.append(("ok", "modo monitor soportado"))
+        else:
+            res.append(("fallo", "modo monitor NO soportado por el driver"))
+        if re.search(r"^\s*\*\s*AP\b", out, re.M):
+            res.append(("ok", "modo AP soportado (portal/Karma)"))
+    else:
+        res.append(("fallo", "iw no instalado -> opción instalar"))
+    res.append(("ok" if wifi["monitor"] else "aviso",
+                "modo monitor activo" if wifi["monitor"]
+                else "modo monitor apagado (tecla m / airmon-ng start)"))
+    if shutil.which("airmon-ng"):
+        res.append(("ok", "aircrack-ng presente"))
+    else:
+        res.append(("fallo", "aircrack-ng no instalado -> opción instalar"))
+    return res
+
+
+def comprobar_sdr(cfg):
+    res = []
+    sdr = detectar_sdr(cfg)
+    if sdr["dongle"]:
+        res.append(("ok", f"dongle RTL2832 por USB ({sdr['usb_id']})"))
+    else:
+        res.append(("fallo", "dongle no detectado por USB (lsusb 0bda:2838)"))
+    if _modulo_cargado("dvb_usb_rtl28xxu"):
+        res.append(("fallo", "driver DVB cargado: bloquea el dongle. "
+                             "Arreglo: blacklist + reconectar (opción instalar)"))
+    else:
+        res.append(("ok", "driver DVB no está bloqueando"))
+    blacklist = False
+    try:
+        for nombre in os.listdir("/etc/modprobe.d"):
+            with open(os.path.join("/etc/modprobe.d", nombre),
+                      encoding="utf-8", errors="ignore") as f:
+                if "blacklist dvb_usb_rtl28xxu" in f.read():
+                    blacklist = True
+    except OSError:
+        pass
+    res.append(("ok" if blacklist else "aviso",
+                "blacklist dvb_usb_rtl28xxu presente" if blacklist
+                else "sin blacklist DVB (se crea al instalar)"))
+    if shutil.which("rtl_power") and shutil.which("rtl_tcp"):
+        res.append(("ok", "paquete rtl-sdr presente"))
+    else:
+        res.append(("fallo", "rtl-sdr no instalado -> opción instalar"))
+    res.append(("ok" if sdr["rtl_tcp"] else "aviso",
+                "rtl_tcp respondiendo en 127.0.0.1:1234" if sdr["rtl_tcp"]
+                else "rtl_tcp apagado (arranca con: rtl_tcp -a 127.0.0.1)"))
+    res.append(("ok" if cfg.get("ppm") is not None else "aviso",
+                f"PPM calibrado: {cfg['ppm']}" if cfg.get("ppm") is not None
+                else "PPM sin calibrar (calibrar-ppm-rtl.py del kit)"))
+    return res
+
+
+def comprobar_bt(cfg):
+    res = []
+    if not shutil.which("bluetoothctl"):
+        return [("fallo", "bluez no instalado -> opción instalar")]
+    _, out = correr(["bluetoothctl", "list"], timeout=10)
+    if "Controller" in out:
+        res.append(("ok", "controlador Bluetooth presente"))
+    else:
+        res.append(("fallo", "sin controlador Bluetooth "
+                             "(el BT de la RT3290 suele fallar en Linux)"))
+    if shutil.which("systemctl"):
+        codigo, out = correr(["systemctl", "is-active", "bluetooth"],
+                             timeout=10)
+        res.append(("ok" if out.strip() == "active" else "aviso",
+                    f"servicio bluetooth: {out.strip() or 'desconocido'}"))
+    return res
+
+
+def comprobar_sistema(cfg):
+    res = []
+    distro_id, distro_nombre = detectar_distro()
+    res.append(("ok", f"distro: {distro_nombre}"))
+    res.append(("ok", f"kernel: {os.uname().release}"))
+    faltan = [h for h in HERRAMIENTAS if not shutil.which(h)]
+    if faltan:
+        res.append(("aviso", f"herramientas faltantes: {', '.join(faltan)}"))
+    else:
+        res.append(("ok", "todas las herramientas presentes"))
+    return res
+
+
+COMPROBADORES = [
+    ("WiFi RT3290", comprobar_wifi),
+    ("SDR RTL2832", comprobar_sdr),
+    ("Bluetooth", comprobar_bt),
+    ("Sistema", comprobar_sistema),
+]
+
+MARCA = {"ok": "[OK]  ", "fallo": "[FALLO]", "aviso": "[!]   "}
+
+
+def mostrar_drivers(cfg):
+    for nombre, funcion in COMPROBADORES:
+        lineas = [f"{MARCA[est]} {txt}" for est, txt in funcion(cfg)]
+        print(caja(f"DRIVER — {nombre}", lineas))
+    return 0
+
+
+# ---------------------------------------------------------------- instalador
+
+def comando_instalacion():
+    distro_id, _ = detectar_distro()
+    paquetes = PAQUETES.get(distro_id, PAQUETES["debian"])
+    return distro_id, paquetes
+
+
+def instalar(cfg, confirmar=True, log=print):
+    distro_id, paquetes = comando_instalacion()
+    _, distro_nombre = detectar_distro()
+    log(f"Distro detectada: {distro_nombre} ({distro_id})")
+    if distro_id == "ubuntu":
+        log("Nota: en Ubuntu hace falta el repo universe; kismet no está "
+            "en los repos oficiales (queda fuera, el resto sí).")
+    pasos = [
+        ["sudo", "apt", "update"],
+        ["sudo", "apt", "install", "-y"] + paquetes,
+    ]
+    for cmd in pasos:
+        log("$ " + " ".join(cmd))
+    log("Además: blacklist del driver DVB para liberar el dongle RTL2832.")
+    if confirmar:
+        r = input("¿Instalar ahora? [s/N] ").strip().lower()
+        if r not in ("s", "si", "sí", "y"):
+            log("Cancelado.")
+            return 0
+    for cmd in pasos:
+        log(f"Ejecutando: {' '.join(cmd[:4])} ...")
+        codigo = subprocess.call(cmd)
+        if codigo != 0:
+            log(f"[!] Terminó con código {codigo}. En Ubuntu revisa que "
+                f"universe esté activo: sudo add-apt-repository universe")
+            return codigo
+    # Blacklist DVB: sin esto el kernel se queda el dongle como sintonizador TV
+    ruta = "/etc/modprobe.d/blacklist-rtl2832.conf"
+    codigo = subprocess.call(
+        ["sudo", "sh", "-c",
+         f"echo 'blacklist dvb_usb_rtl28xxu' > {ruta} && "
+         f"echo 'blacklist rtl2832' >> {ruta}"])
+    if codigo == 0:
+        log(f"Blacklist escrita en {ruta}. Desconecta y reconecta el "
+            f"dongle (o reinicia) para que surta efecto.")
+    else:
+        log("[!] No pude escribir la blacklist; hazlo a mano: "
+            f"echo 'blacklist dvb_usb_rtl28xxu' | sudo tee {ruta}")
+    log("Instalación terminada. Verifica con: python3 panel-pc.py drivers")
+    return 0
+
+
+# ---------------------------------------------------------------- pasos WiFi
+
+def paso_wifi_monitor(cfg, paso, log):
+    accion = paso.get("accion", "on")
+    if not shutil.which("airmon-ng"):
+        return "airmon-ng no está instalado (opción instalar)"
+    if accion == "on":
+        cmd = ["sudo", "airmon-ng", "start", cfg["interfaz_wifi"]]
+    else:
+        cmd = ["sudo", "airmon-ng", "stop", cfg["interfaz_monitor"]]
+    log(f"$ {' '.join(cmd)}")
+    codigo, out = correr(cmd, timeout=30)
+    return out.splitlines()[-1] if out else f"código {codigo}"
+
+
+def paso_wifi_escaneo(cfg, paso, log):
+    seg = int(paso.get("segundos", 60))
+    if not shutil.which("airodump-ng"):
+        return "airodump-ng no está instalado"
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           "escaneo-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+    cmd = ["sudo", "timeout", str(seg), "airodump-ng",
+           "--write", destino, "--output-format", "csv",
+           cfg["interfaz_monitor"]]
+    log(f"$ {' '.join(cmd)}  (Ctrl+C para cortar)")
+    correr(cmd, timeout=seg + 15)
+    return f"escaneo de {seg}s guardado en {destino}-01.csv"
+
+
+def paso_wifi_wps(cfg, paso, log):
+    seg = int(paso.get("segundos", 30))
+    if not shutil.which("wash"):
+        return "wash no está instalado (paquete reaver)"
+    cmd = ["sudo", "timeout", str(seg), "wash", "-i", cfg["interfaz_monitor"]]
+    log(f"$ {' '.join(cmd)}")
+    _, out = correr(cmd, timeout=seg + 15)
+    redes = [ln for ln in out.splitlines() if re.search(r"([0-9A-F]{2}:){5}", ln)]
+    return f"{len(redes)} redes con WPS en {seg}s"
+
+
+def paso_wifi_pmkid(cfg, paso, log):
+    seg = int(paso.get("segundos", 60))
+    if not shutil.which("hcxdumptool"):
+        return "hcxdumptool no está instalado"
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           "pmkid-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                           + ".pcapng")
+    cmd = ["sudo", "timeout", str(seg), "hcxdumptool",
+           "-i", cfg["interfaz_monitor"], "-o", destino]
+    log(f"$ {' '.join(cmd)}")
+    correr(cmd, timeout=seg + 15)
+    return f"captura PMKID de {seg}s en {destino}"
+
+
+def paso_wifi_arp(cfg, paso, log):
+    if not shutil.which("arp-scan"):
+        return "arp-scan no está instalado"
+    cmd = ["sudo", "arp-scan", "--localnet"]
+    log(f"$ {' '.join(cmd)}")
+    _, out = correr(cmd, timeout=60)
+    hosts = [ln for ln in out.splitlines()
+             if re.match(r"\d+\.\d+\.\d+\.\d+", ln)]
+    return f"{len(hosts)} equipos en tu red local"
+
+
+def paso_wifi_detector_deauth(cfg, paso, log):
+    seg = int(paso.get("segundos", 120))
+    if not shutil.which("tshark"):
+        return "tshark no está instalado (o usa Kismet para el detector)"
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           "deauth-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                           + ".log")
+    cmd = ["sudo", "timeout", str(seg), "tshark",
+           "-i", cfg["interfaz_monitor"],
+           "-Y", "wlan.fc.type_subtype==0x0c",
+           "-T", "fields", "-e", "frame.time", "-e", "wlan.sa", "-e", "wlan.da"]
+    log(f"$ {' '.join(cmd)}")
+    _, out = correr(cmd, timeout=seg + 15)
+    tramas = [ln for ln in out.splitlines() if ln.strip()]
+    with open(destino, "w", encoding="utf-8") as f:
+        f.write("\n".join(tramas))
+    return f"{len(tramas)} tramas deauth en {seg}s -> {destino}"
+
+
+# ---------------------------------------------------------------- pasos SDR
+
+def espectro_ascii(cfg, banda, log):
+    if banda not in BANDAS_SDR:
+        return f"banda desconocida: {banda} (usa {', '.join(BANDAS_SDR)})"
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ini, fin, nombre = BANDAS_SDR[banda]
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           f"espectro-{banda}-"
+                           + datetime.now().strftime("%Y%m%d-%H%M%S") + ".csv")
+    cmd = ["rtl_power", "-f", f"{ini/1e6:.0f}M:{fin/1e6:.0f}M:100k",
+           "-g", "40", "-i", "1", "-1", destino]
+    if cfg.get("ppm") is not None:
+        cmd[1:1] = ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    codigo, out = correr(cmd, timeout=120)
+    if codigo != 0 or not os.path.exists(destino):
+        return f"rtl_power falló: {out.splitlines()[-1] if out else codigo}"
+    puntos = leer_rtl_power(destino)
+    if not puntos:
+        return "sin datos del dongle (¿conectado? ¿driver DVB en uso?)"
+    dibujar_espectro(puntos, nombre)
+    pico = max(puntos, key=lambda p: p[1])
+    return f"{nombre}: pico {pico[1]:.1f} dB en {pico[0]/1e6:.2f} MHz -> {destino}"
+
+
+def leer_rtl_power(ruta):
+    puntos = []
+    with open(ruta, encoding="utf-8", errors="ignore") as f:
+        for ln in f:
+            campos = [c.strip() for c in ln.split(",")]
+            if len(campos) < 7:
+                continue
+            try:
+                f_ini, paso = float(campos[2]), float(campos[4])
+                valores = [float(v) for v in campos[6:] if v]
+            except ValueError:
+                continue
+            for i, db in enumerate(valores):
+                puntos.append((f_ini + i * paso, db))
+            break
+    return puntos
+
+
+def dibujar_espectro(puntos, titulo, columnas=60, filas=10):
+    grupo = max(1, len(puntos) // columnas)
+    cols = []
+    for i in range(0, len(puntos), grupo):
+        trozo = puntos[i:i + grupo]
+        cols.append(max(trozo, key=lambda p: p[1]))
+    cols = cols[:columnas]
+    dbs = [db for _, db in cols]
+    lo, hi = min(dbs), max(dbs)
+    if hi - lo < 1:
+        hi = lo + 1
+    print(caja(f"ESPECTRO {titulo}  ({lo:.0f} a {hi:.0f} dB)", []))
+    for nivel in range(filas, 0, -1):
+        umbral = lo + (hi - lo) * nivel / filas
+        print("  " + "".join("#" if db >= umbral else " " for db in dbs))
+    print("  " + "-" * len(cols))
+    print(f"  {cols[0][0]/1e6:.1f} MHz" + " " * (len(cols) - 18)
+          + f"{cols[-1][0]/1e6:.1f} MHz")
+
+
+def paso_sdr_externo(cfg, paso, log, script, args):
+    ruta = os.path.join(BASE, script)
+    if not os.path.exists(ruta):
+        return (f"{script} no está junto al panel; copia el kit RTL "
+                f"a esta carpeta o usa el espectro integrado")
+    cmd = [sys.executable, ruta] + args
+    log(f"$ {' '.join(cmd)}")
+    codigo, out = correr(cmd, timeout=900)
+    return out.splitlines()[-1] if out else f"código {codigo}"
+
+
+def paso_sdr_registro(cfg, paso, log):
+    return paso_sdr_externo(cfg, paso, log, "registro-entorno-rf.py",
+                            ["capturar", "--perfil", paso.get("perfil", "rapido")])
+
+
+def paso_sdr_exposicion(cfg, paso, log):
+    return paso_sdr_externo(cfg, paso, log, "exposicion-rf.py", ["medir"])
+
+
+def paso_sdr_elrs(cfg, paso, log):
+    seg = int(paso.get("segundos", 30))
+    return paso_sdr_externo(cfg, paso, log, "elrs-crossfire-rtl.py",
+                            ["watch", "--freq", "915", "--seconds", str(seg)])
+
+
+PASOS = {
+    "wifi_monitor": paso_wifi_monitor,
+    "wifi_escaneo": paso_wifi_escaneo,
+    "wifi_wps": paso_wifi_wps,
+    "wifi_pmkid": paso_wifi_pmkid,
+    "wifi_arp": paso_wifi_arp,
+    "wifi_detector_deauth": paso_wifi_detector_deauth,
+    "sdr_espectro": lambda cfg, paso, log: espectro_ascii(
+        cfg, paso.get("banda", "fm"), log),
+    "sdr_registro": paso_sdr_registro,
+    "sdr_exposicion": paso_sdr_exposicion,
+    "sdr_elrs": paso_sdr_elrs,
+}
+
+
+# ------------------------------------------------- propuestas complementarias
+# 1 escáner vivo · 2 handshake dirigido · 3 beacon/probe flood ·
+# 4 evil portal/karma · 5 mapa de canales · 6 historial de redes ·
+# 7 espectro en vivo (cascada) · 8 ADS-B · 9 escucha FM · 10 rtl_433 ·
+# 11 calibrador PPM · 12 grabación IQ · 13 temperaturas ·
+# 14 informe de sesión · 15 programador · 16 notificaciones ·
+# 17 sincronizar kit Termux
+
+def parsear_airodump_csv(texto):
+    """CSV de airodump-ng -> lista de redes dict."""
+    redes = []
+    en_redes = False
+    for ln in texto.splitlines():
+        if ln.startswith("BSSID"):
+            en_redes = True
+            continue
+        if ln.startswith("Station MAC"):
+            break
+        if not en_redes or not ln.strip():
+            continue
+        c = [x.strip() for x in ln.split(",")]
+        if len(c) < 14 or not re.match(r"([0-9A-F]{2}:){5}", c[0]):
+            continue
+        try:
+            redes.append({"bssid": c[0], "canal": int(c[3]),
+                          "senal": int(c[8]), "cifrado": c[5],
+                          "ssid": c[13] or "(oculta)"})
+        except ValueError:
+            continue
+    return sorted(redes, key=lambda r: r["senal"], reverse=True)
+
+
+def _lanzar_airodump(cfg, extra=None):
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           "vivo-" + datetime.now().strftime("%H%M%S"))
+    cmd = ["sudo", "airodump-ng", "--write", destino,
+           "--output-format", "csv", "--write-interval", "2"]
+    if extra:
+        cmd += extra
+    cmd.append(cfg["interfaz_monitor"])
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    return proc, destino + "-01.csv"
+
+
+def escaner_vivo(cfg, segundos=0):
+    """1. Tabla de redes refrescándose (Ctrl+C para salir)."""
+    if not shutil.which("airodump-ng"):
+        return "airodump-ng no está instalado"
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    proc, csv_path = _lanzar_airodump(cfg)
+    inicio = time.time()
+    redes = []
+    try:
+        while True:
+            time.sleep(2)
+            if os.path.exists(csv_path):
+                with open(csv_path, encoding="utf-8", errors="ignore") as f:
+                    redes = parsear_airodump_csv(f.read())
+            if cfg.get("limpiar_pantalla", True):
+                limpiar_pantalla()
+            lineas = [f"{'SSID':<24} {'BSSID':<18} {'Canal':>5} "
+                      f"{'Señal':>6}  Cifrado", "-" * 68]
+            for r in redes[:20]:
+                lineas.append(f"{r['ssid'][:24]:<24} {r['bssid']:<18} "
+                              f"{r['canal']:>5} {r['senal']:>5}  {r['cifrado']}")
+            lineas.append(f"\n{len(redes)} redes · Ctrl+C para salir")
+            print(caja("ESCÁNER WIFI EN VIVO", lineas))
+            if segundos and time.time() - inicio >= segundos:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+    registrar_redes(cfg, redes)
+    return f"{len(redes)} redes vistas; registradas en el historial"
+
+
+def detectar_handshake_texto(texto):
+    """Salida de aircrack-ng -> True si hay handshake capturado."""
+    m = re.search(r"\((\d+) handshake", texto)
+    return bool(m and int(m.group(1)) > 0)
+
+
+def paso_wifi_handshake(cfg, paso, log):
+    """2. Captura dirigida: BSSID + canal fijos hasta ver el handshake."""
+    bssid, canal = paso.get("bssid"), paso.get("canal")
+    seg = int(paso.get("segundos", 180))
+    if not bssid or not canal:
+        return "falta bssid/canal (elige la red en el menú)"
+    if not shutil.which("airodump-ng"):
+        return "airodump-ng no está instalado"
+    destino = os.path.join(cfg["carpeta_capturas"],
+                           "handshake-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+    cmd = ["sudo", "airodump-ng", "--bssid", bssid, "--channel", str(canal),
+           "--write", destino, cfg["interfaz_monitor"]]
+    log(f"$ {' '.join(cmd)}  (esperando handshake, máx {seg}s)")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    inicio = time.time()
+    encontrado = False
+    try:
+        while time.time() - inicio < seg:
+            time.sleep(5)
+            cap = destino + "-01.cap"
+            if os.path.exists(cap) and shutil.which("aircrack-ng"):
+                _, out = correr(["aircrack-ng", cap], timeout=20)
+                if detectar_handshake_texto(out):
+                    encontrado = True
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+    if encontrado:
+        notificar(cfg, f"Handshake capturado de {bssid}")
+        return f"handshake capturado -> {destino}-01.cap"
+    return f"sin handshake en {seg}s (captura en {destino}-01.cap)"
+
+
+def paso_wifi_mdk4(cfg, paso, log, modo, nombre):
+    """3. Beacon spam (b) y probe flood (p) con mdk4."""
+    seg = int(paso.get("segundos", 30))
+    if not shutil.which("mdk4"):
+        return "mdk4 no está instalado (opción instalar)"
+    cmd = ["sudo", "timeout", str(seg), "mdk4", cfg["interfaz_monitor"], modo]
+    log(f"$ {' '.join(cmd)}")
+    correr(cmd, timeout=seg + 15)
+    return f"{nombre} durante {seg}s terminado"
+
+
+def paso_wifi_bettercap(cfg, paso, log, modo):
+    """4. Evil Portal / Karma con bettercap (caplet temporal)."""
+    seg = int(paso.get("segundos", 120))
+    if not shutil.which("bettercap"):
+        return "bettercap no está instalado (opción instalar)"
+    ssid = paso.get("ssid", cfg.get("ssid_portal", "WiFi-Gratis"))
+    if modo == "portal":
+        caplet = (f"set wifi.ap.ssid {ssid}\nset wifi.ap.channel 6\n"
+                  f"wifi.recon on\nwifi.ap on\n")
+        nombre = f"Evil Portal «{ssid}»"
+    else:
+        caplet = "set wifi.karma.enabled true\nwifi.recon on\n"
+        nombre = "Karma"
+    ruta = os.path.join(cfg["carpeta_capturas"], f"bettercap-{modo}.cap")
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write(caplet)
+    cmd = ["sudo", "timeout", str(seg), "bettercap",
+           "-iface", cfg["interfaz_wifi"], "-caplet", ruta]
+    log(f"$ {' '.join(cmd)}")
+    correr(cmd, timeout=seg + 15)
+    return f"{nombre} activo {seg}s (caplet en {ruta})"
+
+
+def mapa_canales(redes):
+    """5. Ocupación por canal 1-14 desde la lista de redes."""
+    por_canal = {}
+    for r in redes:
+        por_canal.setdefault(r["canal"], []).append(r["senal"])
+    lineas = []
+    for canal in range(1, 15):
+        senales = por_canal.get(canal, [])
+        media = sum(senales) / len(senales) if senales else 0
+        lineas.append(f"Canal {canal:>2}: {len(senales):>2} redes "
+                      f"{barra(len(senales), 10, 20)} "
+                      f"{'media ' + format(media, '.0f') + ' dBm' if senales else 'libre'}")
+    return lineas
+
+
+def _ruta_historial(cfg):
+    return os.path.join(cfg["carpeta_capturas"], "historial-redes.csv")
+
+
+def registrar_redes(cfg, redes):
+    """6. Añade las redes vistas al historial con fecha."""
+    if not redes:
+        return 0
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    ruta = _ruta_historial(cfg)
+    nuevo = not os.path.exists(ruta)
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(ruta, "a", encoding="utf-8") as f:
+        if nuevo:
+            f.write("fecha,bssid,ssid,canal,senal,cifrado\n")
+        for r in redes:
+            ssid = r["ssid"].replace(",", " ")
+            f.write(f"{ahora},{r['bssid']},{ssid},{r['canal']},"
+                    f"{r['senal']},{r['cifrado']}\n")
+    return len(redes)
+
+
+def resumen_historial(cfg):
+    ruta = _ruta_historial(cfg)
+    if not os.path.exists(ruta):
+        return ["Sin historial todavía: corre el escáner en vivo."]
+    vistas, fechas = {}, set()
+    with open(ruta, encoding="utf-8", errors="ignore") as f:
+        next(f, None)
+        for ln in f:
+            c = ln.strip().split(",")
+            if len(c) < 6:
+                continue
+            fechas.add(c[0][:10])
+            vistas.setdefault(c[1], {"ssid": c[2], "dias": set()})
+            vistas[c[1]]["dias"].add(c[0][:10])
+    siempre = [v["ssid"] for v in vistas.values()
+               if len(v["dias"]) == len(fechas) and len(fechas) > 1]
+    return [f"{len(vistas)} redes distintas en {len(fechas)} día(s).",
+            f"Siempre presentes: {', '.join(siempre) if siempre else '—'}"]
+
+
+def fila_cascada(puntos, ancho=64):
+    """7. Una fila de cascada: intensidad -> carácter."""
+    if not puntos:
+        return " " * ancho
+    grupo = max(1, len(puntos) // ancho)
+    cols = [max(puntos[i:i + grupo], key=lambda p: p[1])[1]
+            for i in range(0, len(puntos), grupo)][:ancho]
+    lo, hi = min(cols), max(cols)
+    if hi - lo < 1:
+        hi = lo + 1
+    escala = " .:-=+*#%@"
+    return "".join(escala[min(9, int((db - lo) / (hi - lo) * 10))]
+                   for db in cols)
+
+
+def espectro_vivo(cfg, banda="fm"):
+    """7. Cascada ASCII continua con rtl_power (Ctrl+C para salir)."""
+    if banda not in BANDAS_SDR:
+        return f"banda desconocida: {banda}"
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ini, fin, nombre = BANDAS_SDR[banda]
+    print(caja(f"ESPECTRO EN VIVO — {nombre} (Ctrl+C para salir)", []))
+    filas = 0
+    try:
+        while True:
+            destino = "/tmp/panel-espectro-vivo.csv"
+            cmd = ["rtl_power", "-f", f"{ini/1e6:.0f}M:{fin/1e6:.0f}M:100k",
+                   "-g", "40", "-i", "1", "-1", destino]
+            if cfg.get("ppm") is not None:
+                cmd[1:1] = ["-p", str(cfg["ppm"])]
+            codigo, _ = correr(cmd, timeout=30)
+            if codigo != 0 or not os.path.exists(destino):
+                return "rtl_power falló (¿dongle conectado? ¿driver DVB?)"
+            puntos = leer_rtl_power(destino)
+            print(f"{datetime.now().strftime('%H:%M:%S')} |"
+                  f"{fila_cascada(puntos)}|")
+            filas += 1
+    except KeyboardInterrupt:
+        pass
+    return f"cascada de {banda} terminada ({filas} filas)"
+
+
+def parsear_sbs(linea):
+    """8. Línea SBS-1 de dump1090 -> dict avión o None."""
+    c = linea.strip().split(",")
+    if len(c) < 22 or c[0] != "MSG":
+        return None
+    return {"icao": c[4], "vuelo": c[10].strip(), "altitud": c[11],
+            "velocidad": c[12], "lat": c[14], "lon": c[15]}
+
+
+def paso_sdr_adsb(cfg, paso, log):
+    """8. ADS-B 1090 MHz con dump1090/readsb si están instalados."""
+    seg = int(paso.get("segundos", 60))
+    binario = next((b for b in ("dump1090", "readsb", "dump1090-fa",
+                                 "dump1090-mutability")
+                    if shutil.which(b)), None)
+    if not binario:
+        return ("dump1090 no está instalado: opción instalar "
+                "(paquete dump1090-mutability)")
+    cmd = ["timeout", str(seg), binario, "--net", "--quiet"]
+    log(f"$ {' '.join(cmd)}  (aviones en http://localhost:8080)")
+    correr(cmd, timeout=seg + 15)
+    return f"ADS-B escuchando {seg}s en 1090 MHz"
+
+
+def paso_sdr_fm(cfg, paso, log):
+    """9. Escucha FM con audio por el altavoz de la PC."""
+    freq = float(paso.get("freq_mhz", cfg.get("freq_fm_mhz", 98.5)))
+    seg = int(paso.get("segundos", 60))
+    if not shutil.which("rtl_fm"):
+        return "rtl_fm no está instalado (paquete rtl-sdr)"
+    if not shutil.which("aplay"):
+        return "aplay no está instalado (paquete alsa-utils)"
+    ppm = f" -p {cfg['ppm']}" if cfg.get("ppm") is not None else ""
+    orden = (f"timeout {seg} rtl_fm -f {freq}M -M wbfm -s 200k -r 48k"
+             f"{ppm} - | aplay -r 48000 -f S16_LE -t raw -q")
+    log(f"$ {orden}")
+    subprocess.call(orden, shell=True)
+    return f"escucha FM {freq} MHz durante {seg}s terminada"
+
+
+def parsear_rtl433(linea):
+    """10. Línea JSON de rtl_433 -> dict o None."""
+    try:
+        datos = json.loads(linea)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(datos, dict) or "model" not in datos:
+        return None
+    return datos
+
+
+def paso_sdr_433(cfg, paso, log):
+    """10. Decodificador 433 MHz (sensores, mandos, meteo)."""
+    seg = int(paso.get("segundos", 60))
+    if not shutil.which("rtl_433"):
+        return "rtl_433 no está instalado (opción instalar)"
+    cmd = ["timeout", str(seg), "rtl_433", "-f", "433.92M", "-F", "json"]
+    if cfg.get("ppm") is not None:
+        cmd += ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    _, out = correr(cmd, timeout=seg + 15)
+    dispositivos = {}
+    for ln in out.splitlines():
+        d = parsear_rtl433(ln)
+        if d:
+            clave = f"{d.get('model')} id={d.get('id', '?')}"
+            dispositivos[clave] = dispositivos.get(clave, 0) + 1
+    if not dispositivos:
+        return f"sin dispositivos 433 decodificados en {seg}s"
+    detalle = ", ".join(f"{k} x{v}" for k, v in dispositivos.items())
+    return f"{len(dispositivos)} dispositivos 433: {detalle}"
+
+
+def centroide_ppm(puntos, freq_objetivo_hz):
+    """11. PPM desde el centroide de potencia alrededor de una emisora."""
+    if not puntos:
+        return None
+    pico = max(puntos, key=lambda p: p[1])
+    ventana = [(f, 10 ** (db / 10)) for f, db in puntos
+               if abs(f - pico[0]) <= 100e3]
+    total = sum(p for _, p in ventana)
+    if total <= 0:
+        return None
+    centro = sum(f * p for f, p in ventana) / total
+    return (centro - freq_objetivo_hz) / freq_objetivo_hz * 1e6
+
+
+def calibrar_ppm(cfg, freq_mhz=None):
+    """11. Mide el desfase del cristal contra una FM conocida y lo guarda."""
+    freq = float(freq_mhz or cfg.get("freq_fm_mhz", 98.5))
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    destino = "/tmp/panel-ppm.csv"
+    cmd = ["rtl_power", "-f", f"{freq-0.5:.1f}M:{freq+0.5:.1f}M:5k",
+           "-g", "40", "-i", "1", "-1", destino]
+    codigo, out = correr(cmd, timeout=60)
+    if codigo != 0 or not os.path.exists(destino):
+        return f"rtl_power falló: {out.splitlines()[-1] if out else codigo}"
+    ppm = centroide_ppm(leer_rtl_power(destino), freq * 1e6)
+    if ppm is None:
+        return "sin señal suficiente para calibrar"
+    cfg["ppm"] = round(ppm)
+    guardar_config(cfg)
+    return f"PPM medido contra {freq} MHz: {cfg['ppm']} (guardado en config)"
+
+
+def paso_sdr_iq(cfg, paso, log):
+    """12. Grabación IQ cruda .cu8 con fecha."""
+    freq = float(paso.get("freq_mhz", 915))
+    seg = int(paso.get("segundos", 10))
+    if not shutil.which("rtl_sdr"):
+        return "rtl_sdr no está instalado (paquete rtl-sdr)"
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    destino = os.path.join(
+        cfg["carpeta_capturas"],
+        f"iq-{freq:.0f}mhz-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".cu8")
+    cmd = ["timeout", str(seg), "rtl_sdr", "-f", f"{freq}M",
+           "-s", "2.4M", "-g", "40", destino]
+    if cfg.get("ppm") is not None:
+        cmd[2:2] = ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    correr(cmd, timeout=seg + 15)
+    tam = os.path.getsize(destino) if os.path.exists(destino) else 0
+    return f"IQ grabado: {destino} ({fmt_bytes(tam)})"
+
+
+def leer_temperaturas():
+    """13. Temperaturas de /sys/class/thermal y hwmon, en °C."""
+    temps = {}
+    base = "/sys/class/thermal"
+    try:
+        for zona in sorted(os.listdir(base)):
+            if not zona.startswith("thermal_zone"):
+                continue
+            try:
+                with open(os.path.join(base, zona, "type"),
+                          encoding="utf-8") as f:
+                    nombre = f.read().strip()
+                with open(os.path.join(base, zona, "temp"),
+                          encoding="utf-8") as f:
+                    temps[nombre] = int(f.read().strip()) / 1000
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return temps
+
+
+def generar_informe(cfg):
+    """14. Informe de sesión en Markdown dentro de capturas/."""
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    destino = os.path.join(
+        cfg["carpeta_capturas"],
+        "informe-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".md")
+    distro_id, distro_nombre = detectar_distro()
+    lineas = [f"# Informe de sesión — {datetime.now():%Y-%m-%d %H:%M}",
+              "", f"- Sistema: {distro_nombre} · kernel {os.uname().release}",
+              f"- PPM del dongle: {cfg.get('ppm')}", ""]
+    for nombre, funcion in COMPROBADORES:
+        lineas.append(f"## Driver — {nombre}")
+        for est, txt in funcion(cfg):
+            lineas.append(f"- {MARCA[est].strip()} {txt}")
+        lineas.append("")
+    lineas.append("## Historial de redes")
+    lineas += [f"- {ln}" for ln in resumen_historial(cfg)] + [""]
+    lineas.append("## Capturas y registros")
+    try:
+        archivos = sorted(os.listdir(cfg["carpeta_capturas"]))
+    except OSError:
+        archivos = []
+    for a in archivos:
+        ruta = os.path.join(cfg["carpeta_capturas"], a)
+        lineas.append(f"- {a} ({fmt_bytes(os.path.getsize(ruta))})")
+    with open(destino, "w", encoding="utf-8") as f:
+        f.write("\n".join(lineas) + "\n")
+    return f"informe generado: {destino}"
+
+
+def toca_correr(entrada, ahora, ultima):
+    """15. ¿Toca ejecutar esta entrada programada?"""
+    if "cada_minutos" in entrada:
+        if ultima is None:
+            return True
+        return (ahora - ultima).total_seconds() >= entrada["cada_minutos"] * 60
+    if "hora" in entrada:
+        hh, mm = (int(x) for x in entrada["hora"].split(":"))
+        objetivo = ahora.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if ahora < objetivo:
+            return False
+        return ultima is None or ultima < objetivo
+    return False
+
+
+def programador(cfg):
+    """15. Ejecuta los perfiles programados en config (Ctrl+C para salir)."""
+    programados = cfg.get("programados", [])
+    if not programados:
+        return ("sin perfiles programados: añade entradas a "
+                "'programados' en panel-pc-config.json")
+    print(caja("PROGRAMADOR", [str(p) for p in programados]
+               + ["", "Ctrl+C para salir"]))
+    ultimas = {}
+    try:
+        while True:
+            ahora = datetime.now()
+            for i, entrada in enumerate(programados):
+                if toca_correr(entrada, ahora, ultimas.get(i)):
+                    print(f"[{ahora:%H:%M:%S}] Ejecutando {entrada['perfil']}")
+                    ejecutar_perfil(cfg, entrada["perfil"], confirmar=False)
+                    ultimas[i] = ahora
+            time.sleep(20)
+    except KeyboardInterrupt:
+        pass
+    return "programador detenido"
+
+
+def notificar(cfg, mensaje):
+    """16. Aviso al teléfono por Telegram o ntfy, si está configurado."""
+    conf = cfg.get("notificaciones", {})
+    token, chat = conf.get("telegram_token"), conf.get("telegram_chat")
+    tema = conf.get("ntfy_tema")
+    if not token and not tema:
+        return "notificaciones sin configurar (config: notificaciones)"
+    import urllib.parse
+    import urllib.request
+    try:
+        if token and chat:
+            datos = urllib.parse.urlencode(
+                {"chat_id": chat, "text": mensaje}).encode()
+            urllib.request.urlopen(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=datos, timeout=10)
+            return "aviso enviado por Telegram"
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{tema}", data=mensaje.encode())
+        urllib.request.urlopen(req, timeout=10)
+        return "aviso enviado por ntfy"
+    except Exception as e:
+        return f"aviso no enviado: {e}"
+
+
+def sincronizar_kit(cfg):
+    """17. Fusiona los CSV de registro entre esta carpeta y la del kit."""
+    carpeta_kit = cfg.get("carpeta_kit_termux", "")
+    if not carpeta_kit or not os.path.isdir(carpeta_kit):
+        return ("configura 'carpeta_kit_termux' con la carpeta del kit "
+                "de Termux para sincronizar")
+    nombres = ["registro-entorno-rf.csv", "exposicion-rf.csv",
+               "historial-redes.csv", "vigilante-rf.csv"]
+    total = 0
+    for nombre in nombres:
+        rutas = [os.path.join(cfg["carpeta_capturas"], nombre),
+                 os.path.join(carpeta_kit, nombre)]
+        lineas, cabecera = set(), None
+        for ruta in rutas:
+            if os.path.exists(ruta):
+                with open(ruta, encoding="utf-8", errors="ignore") as f:
+                    contenido = f.read().splitlines()
+                if contenido:
+                    cabecera = contenido[0]
+                    lineas.update(contenido[1:])
+        if cabecera is None:
+            continue
+        os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+        for ruta in rutas:
+            with open(ruta, "w", encoding="utf-8") as f:
+                f.write(cabecera + "\n")
+                f.write("\n".join(sorted(lineas)) + "\n")
+        total += len(lineas)
+    return f"sincronizados {total} registros entre PC y kit Termux"
+
+
+PASOS.update({
+    "wifi_handshake": paso_wifi_handshake,
+    "wifi_beacon_spam": lambda cfg, paso, log: paso_wifi_mdk4(
+        cfg, paso, log, "b", "beacon spam"),
+    "wifi_probe_flood": lambda cfg, paso, log: paso_wifi_mdk4(
+        cfg, paso, log, "p", "probe flood"),
+    "wifi_evil_portal": lambda cfg, paso, log: paso_wifi_bettercap(
+        cfg, paso, log, "portal"),
+    "wifi_karma": lambda cfg, paso, log: paso_wifi_bettercap(
+        cfg, paso, log, "karma"),
+    "sdr_adsb": paso_sdr_adsb,
+    "sdr_fm": paso_sdr_fm,
+    "sdr_433": paso_sdr_433,
+    "sdr_iq": paso_sdr_iq,
+})
+
+
+# ---------------------------------------------------------------- perfiles
+
+def ejecutar_perfil(cfg, nombre, confirmar=True):
+    perfiles = cfg["perfiles"]
+    if nombre not in perfiles:
+        print(f"[!] Perfil desconocido: {nombre}. "
+              f"Disponibles: {', '.join(perfiles)}")
+        return 1
+    perfil = perfiles[nombre]
+    pasos = perfil.get("pasos", [])
+    print(caja(f"PERFIL: {nombre}",
+               [perfil.get("descripcion", ""), ""]
+               + [f"{i+1}. {p['tipo']}  { {k: v for k, v in p.items() if k != 'tipo'} }"
+                  for i, p in enumerate(pasos)]))
+    if confirmar:
+        r = input("¿Ejecutar esta cadena automáticamente? [s/N] ").strip().lower()
+        if r not in ("s", "si", "sí", "y"):
+            print("Cancelado.")
+            return 0
+    os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+    log_path = os.path.join(
+        cfg["carpeta_capturas"],
+        f"perfil-{nombre}-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
+    lineas_log = []
+
+    def log(msg):
+        print("   " + msg)
+        lineas_log.append(msg)
+
+    inicio = time.time()
+    resultados = []
+    for i, paso in enumerate(pasos, 1):
+        tipo = paso.get("tipo", "?")
+        print(f"\n[{i}/{len(pasos)}] {tipo}  {barra(i - 1, len(pasos))}")
+        funcion = PASOS.get(tipo)
+        if funcion is None:
+            resultado = f"tipo de paso desconocido: {tipo}"
+        else:
+            try:
+                resultado = funcion(cfg, paso, log)
+            except KeyboardInterrupt:
+                resultado = "interrumpido por el usuario"
+                resultados.append((tipo, resultado))
+                break
+            except Exception as e:
+                resultado = f"error: {e}"
+        print(f"   -> {resultado}")
+        lineas_log.append(f"[{tipo}] {resultado}")
+        resultados.append((tipo, resultado))
+    duracion = time.time() - inicio
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lineas_log))
+    print(caja(f"RESUMEN {nombre} ({duracion:.0f}s)",
+               [f"{t}: {r}" for t, r in resultados]
+               + ["", f"Registro completo: {log_path}"]))
+    return 0
+
+
+# ------------------------------------------------------------- métricas /proc
+
+def leer_cpu():
+    """{cpu: (total, idle)} desde /proc/stat."""
+    datos = {}
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("cpu"):
+                    partes = ln.split()
+                    valores = [int(v) for v in partes[1:]]
+                    datos[partes[0]] = (sum(valores), valores[3] + valores[4])
+    except OSError:
+        pass
+    return datos
+
+
+def uso_cpu(anterior, actual):
+    """{cpu: porcentaje} entre dos lecturas."""
+    uso = {}
+    for nombre, (total, idle) in actual.items():
+        if nombre in anterior:
+            dt = total - anterior[nombre][0]
+            di = idle - anterior[nombre][1]
+            uso[nombre] = 100.0 * (1 - di / dt) if dt > 0 else 0.0
+    return uso
+
+
+def leer_memoria():
+    datos = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for ln in f:
+                k, v = ln.split(":", 1)
+                datos[k] = int(v.split()[0]) * 1024
+    except OSError:
+        pass
+    total = datos.get("MemTotal", 0)
+    libre = datos.get("MemAvailable", datos.get("MemFree", 0))
+    return {"total": total, "usada": total - libre,
+            "cache": datos.get("Cached", 0),
+            "swap_total": datos.get("SwapTotal", 0),
+            "swap_usada": datos.get("SwapTotal", 0) - datos.get("SwapFree", 0)}
+
+
+def leer_discos():
+    discos = []
+    vistos = set()
+    try:
+        with open("/proc/mounts", encoding="utf-8") as f:
+            for ln in f:
+                dev, punto, tipo = ln.split()[:3]
+                if not dev.startswith("/dev/") or punto in vistos:
+                    continue
+                vistos.add(punto)
+                try:
+                    u = shutil.disk_usage(punto)
+                except OSError:
+                    continue
+                discos.append((punto, u.total, u.used))
+    except OSError:
+        pass
+    return discos[:5]
+
+
+def leer_red():
+    """{interfaz: (rx_bytes, tx_bytes)} desde /proc/net/dev."""
+    datos = {}
+    try:
+        with open("/proc/net/dev", encoding="utf-8") as f:
+            for ln in f.readlines()[2:]:
+                nombre, resto = ln.split(":", 1)
+                campos = resto.split()
+                datos[nombre.strip()] = (int(campos[0]), int(campos[8]))
+    except OSError:
+        pass
+    return datos
+
+
+def leer_procesos(n=8):
+    """Top procesos por CPU desde /proc (aproximado por tiempo acumulado)."""
+    procs = []
+    hz = os.sysconf("SC_CLK_TCK")
+    for nombre in os.listdir("/proc"):
+        if not nombre.isdigit():
+            continue
+        try:
+            with open(f"/proc/{nombre}/stat", encoding="utf-8") as f:
+                campos = f.read().rsplit(") ", 1)
+            comm = campos[0].split("(", 1)[1]
+            resto = campos[1].split()
+            utime, stime = int(resto[11]), int(resto[12])
+            rss = int(resto[21]) * 4096
+            procs.append((int(nombre), comm, (utime + stime) / hz, rss))
+        except (OSError, IndexError, ValueError):
+            continue
+    procs.sort(key=lambda p: p[2], reverse=True)
+    return procs[:n]
+
+
+def fmt_bytes(n):
+    for unidad in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024:
+            return f"{n:.1f} {unidad}"
+        n /= 1024
+    return f"{n:.1f} PiB"
+
+
+# Gráfica braille estilo btop: cada carácter = 2 columnas x 4 filas de puntos
+_BRAILLE = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]]
+
+
+def grafica_braille(valores, ancho, alto, maximo=None):
+    """valores -> lista de `alto` cadenas de `ancho` caracteres braille."""
+    if maximo is None:
+        maximo = max(valores) if valores else 1
+    if maximo <= 0:
+        maximo = 1
+    puntos = ancho * 2
+    serie = list(valores)[-puntos:]
+    serie = [0] * (puntos - len(serie)) + serie
+    filas = []
+    for fila in range(alto):
+        umbral_base = (alto - 1 - fila) * 4  # en cuartos de carácter
+        chars = []
+        for col in range(ancho):
+            codigo = 0x2800
+            for sub in range(2):
+                nivel = serie[col * 2 + sub] / maximo * alto * 4
+                for dy in range(4):
+                    if nivel > umbral_base + (3 - dy):
+                        codigo |= _BRAILLE[dy][sub]
+            chars.append(chr(codigo))
+        filas.append("".join(chars))
+    return filas
+
+
+# ---------------------------------------------------------------- TUI (curses)
+
+def tui(cfg):
+    try:
+        import curses
+    except ImportError:
+        print("curses no disponible; uso el menú ASCII.")
+        return menu(cfg)
+
+    def dibujar_panel(win, y, x, h, w, titulo, color):
+        if h < 3 or w < 10:
+            return
+        win.attron(color)
+        win.addstr(y, x, "╭" + "─" * (w - 2) + "╮")
+        for i in range(1, h - 1):
+            win.addstr(y + i, x, "│")
+            win.addstr(y + i, x + w - 1, "│")
+        win.addstr(y + h - 1, x, "╰" + "─" * (w - 2) + "╯")
+        win.addstr(y, x + 2, f" {titulo} ")
+        win.attroff(color)
+
+    def texto(win, y, x, s, color=0, ancho=None):
+        if ancho:
+            s = s[:ancho]
+        try:
+            win.addstr(y, x, s, color)
+        except Exception:
+            pass
+
+    def barra_tui(win, y, x, ancho, pct, color):
+        lleno = max(0, min(ancho, int(ancho * pct / 100)))
+        texto(win, y, x, "█" * lleno, color)
+        texto(win, y, x + lleno, "░" * (ancho - lleno))
+
+    def principal(win):
+        curses.curs_set(0)
+        win.nodelay(True)
+        win.timeout(1000)
+        curses.start_color()
+        curses.use_default_colors()
+        pares = {"borde": 1, "titulo": 2, "ok": 3, "fallo": 4,
+                 "aviso": 5, "grafica": 6, "acento": 7}
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_WHITE, -1)
+        curses.init_pair(3, curses.COLOR_GREEN, -1)
+        curses.init_pair(4, curses.COLOR_RED, -1)
+        curses.init_pair(5, curses.COLOR_YELLOW, -1)
+        curses.init_pair(6, curses.COLOR_GREEN, -1)
+        curses.init_pair(7, curses.COLOR_MAGENTA, -1)
+        C = {k: curses.color_pair(v) for k, v in pares.items()}
+        C["titulo"] |= curses.A_BOLD
+
+        cpu_prev = leer_cpu()
+        red_prev = leer_red()
+        t_prev = time.time()
+        hist_cpu, hist_rx, hist_tx = [], [], []
+        drivers = {n: f(cfg) for n, f in COMPROBADORES}
+        wifi = detectar_wifi(cfg)
+        sdr = detectar_sdr(cfg)
+        mensaje = ("Listo. q salir · 1-4 perfiles · i instalar · d drivers "
+                   "· m monitor · w escáner · c cascada")
+        tick = 0
+
+        while True:
+            tecla = win.getch()
+            if tecla in (ord("q"), ord("Q")):
+                return 0
+            if tecla in (ord("1"), ord("2"), ord("3"), ord("4")):
+                nombre = list(cfg["perfiles"])[tecla - ord("1")]
+                curses.endwin()
+                ejecutar_perfil(cfg, nombre)
+                input("\nEnter para volver al panel...")
+                win.clear()
+                drivers = {n: f(cfg) for n, f in COMPROBADORES}
+            elif tecla in (ord("i"), ord("I")):
+                curses.endwin()
+                instalar(cfg)
+                input("\nEnter para volver al panel...")
+                win.clear()
+                drivers = {n: f(cfg) for n, f in COMPROBADORES}
+            elif tecla in (ord("d"), ord("D"), ord("r"), ord("R")):
+                drivers = {n: f(cfg) for n, f in COMPROBADORES}
+                wifi, sdr = detectar_wifi(cfg), detectar_sdr(cfg)
+                mensaje = "Comprobadores actualizados."
+            elif tecla in (ord("m"), ord("M")):
+                curses.endwin()
+                accion = "off" if wifi["monitor"] else "on"
+                print(paso_wifi_monitor(cfg, {"accion": accion}, print))
+                input("\nEnter para volver al panel...")
+                win.clear()
+                wifi = detectar_wifi(cfg)
+                drivers = {n: f(cfg) for n, f in COMPROBADORES}
+            elif tecla in (ord("e"), ord("E")):
+                curses.endwin()
+                os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+                print(espectro_ascii(cfg, "fm", print))
+                input("\nEnter para volver al panel...")
+                win.clear()
+            elif tecla in (ord("w"), ord("W")):
+                curses.endwin()
+                print(escaner_vivo(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
+            elif tecla in (ord("c"), ord("C")):
+                curses.endwin()
+                print(espectro_vivo(cfg, "fm"))
+                input("\nEnter para volver al panel...")
+                win.clear()
+
+            alto, ancho = win.getmaxyx()
+            if alto < 24 or ancho < 90:
+                win.erase()
+                texto(win, 0, 0, f"Terminal pequeña ({ancho}x{alto}); "
+                                 f"agranda a 90x24 o usa: panel-pc.py menu")
+                win.refresh()
+                continue
+
+            ahora = time.time()
+            dt = max(0.1, ahora - t_prev)
+            cpu_act = leer_cpu()
+            uso = uso_cpu(cpu_prev, cpu_act)
+            cpu_prev = cpu_act
+            red_act = leer_red()
+            rx = tx = 0
+            for iface, (r, t) in red_act.items():
+                if iface == "lo" or iface not in red_prev:
+                    continue
+                rx += max(0, r - red_prev[iface][0]) / dt
+                tx += max(0, t - red_prev[iface][1]) / dt
+            red_prev = red_act
+            t_prev = ahora
+            hist_cpu.append(uso.get("cpu", 0))
+            hist_rx.append(rx)
+            hist_tx.append(tx)
+            hist_cpu, hist_rx, hist_tx = hist_cpu[-200:], hist_rx[-200:], hist_tx[-200:]
+            tick += 1
+            if tick % 10 == 0:  # refresco lento de hardware
+                wifi, sdr = detectar_wifi(cfg), detectar_sdr(cfg)
+
+            win.erase()
+            # cabecera
+            distro_id, distro_nombre = detectar_distro()
+            try:
+                with open("/proc/uptime", encoding="utf-8") as f:
+                    up = int(float(f.read().split()[0]))
+            except OSError:
+                up = 0
+            cab = (f" panel-pc · {distro_nombre} · {os.uname().nodename} "
+                   f"· up {up//3600:02d}:{(up%3600)//60:02d}:{up%60:02d} "
+                   f"· {datetime.now().strftime('%H:%M:%S')} ")
+            texto(win, 0, 0, cab[:ancho], C["titulo"])
+            texto(win, 0, max(0, ancho - len(mensaje) - 1), mensaje, C["aviso"])
+
+            col_izq = ancho * 55 // 100
+            col_der = ancho - col_izq
+
+            # --- panel CPU (izquierda arriba)
+            nucleos = sorted([k for k in uso if k != "cpu"],
+                             key=lambda k: int(k[3:]))
+            h_cpu = 4 + min(len(nucleos), 8)
+            dibujar_panel(win, 1, 0, h_cpu, col_izq, "cpu", C["borde"])
+            graf = grafica_braille(hist_cpu, col_izq - 22, 3, maximo=100)
+            for i, fila in enumerate(graf):
+                texto(win, 2 + i, 2, fila, C["grafica"])
+            texto(win, 2, col_izq - 18, f"total {uso.get('cpu', 0):5.1f}%", C["titulo"])
+            temps = leer_temperaturas()
+            if temps:
+                t_max = max(temps.values())
+                texto(win, 3, col_izq - 18, f"temp  {t_max:5.1f}°C",
+                      C["fallo"] if t_max >= 85 else C["aviso"] if t_max >= 70
+                      else C["ok"])
+            for i, nucleo in enumerate(nucleos[:8]):
+                y = 5 + i
+                if y >= 1 + h_cpu - 1:
+                    break
+                texto(win, y, 2, f"{nucleo.upper():<5}{uso[nucleo]:5.1f}%")
+                barra_tui(win, y, 14, col_izq - 16, uso[nucleo], C["grafica"])
+
+            # --- panel memoria + discos (izquierda medio)
+            mem = leer_memoria()
+            discos = leer_discos()
+            y0 = 1 + h_cpu
+            h_mem = 5 + len(discos)
+            dibujar_panel(win, y0, 0, h_mem, col_izq, "mem · discos", C["borde"])
+            pct = 100 * mem["usada"] / mem["total"] if mem["total"] else 0
+            texto(win, y0 + 1, 2,
+                  f"RAM  {fmt_bytes(mem['usada'])} / {fmt_bytes(mem['total'])}  {pct:.0f}%")
+            barra_tui(win, y0 + 1, 34, col_izq - 36, pct, C["acento"])
+            pct_s = 100 * mem["swap_usada"] / mem["swap_total"] if mem["swap_total"] else 0
+            texto(win, y0 + 2, 2,
+                  f"Swap {fmt_bytes(mem['swap_usada'])} / {fmt_bytes(mem['swap_total'])}  {pct_s:.0f}%")
+            barra_tui(win, y0 + 2, 34, col_izq - 36, pct_s, C["acento"])
+            for i, (punto, total, usado) in enumerate(discos):
+                pct_d = 100 * usado / total if total else 0
+                texto(win, y0 + 4 + i, 2,
+                      f"{punto:<12} {fmt_bytes(usado):>9} / {fmt_bytes(total):>9} {pct_d:3.0f}%")
+                barra_tui(win, y0 + 4 + i, 40, col_izq - 42, pct_d, C["grafica"])
+
+            # --- panel red (izquierda abajo)
+            y0 = y0 + h_mem
+            h_red = max(6, alto - y0 - 1)
+            dibujar_panel(win, y0, 0, h_red, col_izq, "red", C["borde"])
+            texto(win, y0 + 1, 2,
+                  f"▼ {fmt_bytes(rx)}/s   ▲ {fmt_bytes(tx)}/s")
+            graf_rx = grafica_braille(hist_rx, col_izq - 4, max(1, h_red - 3))
+            for i, fila in enumerate(graf_rx):
+                texto(win, y0 + 2 + i, 2, fila, C["grafica"])
+
+            # --- panel WiFi (derecha arriba) con comprobador
+            x0 = col_izq
+            checks_wifi = drivers["WiFi RT3290"]
+            h_wifi = 3 + len(checks_wifi)
+            dibujar_panel(win, 1, x0, h_wifi, col_der,
+                          f"wifi {cfg['interfaz_wifi']}"
+                          + (" [MONITOR]" if wifi["monitor"] else ""),
+                          C["borde"])
+            for i, (est, txt) in enumerate(checks_wifi):
+                texto(win, 2 + i, x0 + 2, MARCA[est], C[est])
+                texto(win, 2 + i, x0 + 10, txt, 0, col_der - 12)
+
+            # --- panel SDR con comprobador
+            y0 = 1 + h_wifi
+            checks_sdr = drivers["SDR RTL2832"]
+            h_sdr = 3 + len(checks_sdr)
+            dibujar_panel(win, y0, x0, h_sdr, col_der, "sdr RTL2832", C["borde"])
+            for i, (est, txt) in enumerate(checks_sdr):
+                texto(win, y0 + 1 + i, x0 + 2, MARCA[est], C[est])
+                texto(win, y0 + 1 + i, x0 + 10, txt, 0, col_der - 12)
+
+            # --- panel perfiles + herramientas
+            y0 = y0 + h_sdr
+            h_perf = 3 + len(cfg["perfiles"]) + 2
+            dibujar_panel(win, y0, x0, h_perf, col_der,
+                          "perfiles automáticos", C["borde"])
+            for i, (nombre, perfil) in enumerate(cfg["perfiles"].items()):
+                texto(win, y0 + 1 + i, x0 + 2, f"[{i+1}] {nombre}", C["titulo"])
+                texto(win, y0 + 1 + i, x0 + 24,
+                      perfil.get("descripcion", ""), 0, col_der - 26)
+            faltan = [h for h in HERRAMIENTAS if not shutil.which(h)]
+            texto(win, y0 + 1 + len(cfg["perfiles"]), x0 + 2,
+                  f"[i] instalar herramientas ({distro_id})"
+                  + (f" — faltan {len(faltan)}" if faltan else " — completas"),
+                  C["aviso"] if faltan else C["ok"], col_der - 4)
+
+            # --- panel procesos (derecha abajo)
+            y0 = y0 + h_perf
+            h_proc = max(4, alto - y0 - 1)
+            dibujar_panel(win, y0, x0, h_proc, col_der, "procesos", C["borde"])
+            texto(win, y0 + 1, x0 + 2, f"{'PID':>6} {'Programa':<18} {'CPU s':>8} {'Mem':>9}")
+            for i, (pid, comm, cpu_s, rss) in enumerate(
+                    leer_procesos(h_proc - 3)):
+                texto(win, y0 + 2 + i, x0 + 2,
+                      f"{pid:>6} {comm[:18]:<18} {cpu_s:8.1f} {fmt_bytes(rss):>9}",
+                      0, col_der - 4)
+
+            win.refresh()
+
+    return curses.wrapper(principal)
+
+
+# ---------------------------------------------------------------- menú ASCII
+
+def menu(cfg):
+    while True:
+        if cfg.get("limpiar_pantalla", True):
+            limpiar_pantalla()
+        estado(cfg)
+        print(caja("PANEL MULTIMODAL — HP 205 + RTL2832", [
+            "WIFI (RT3290)",
+            "  1. Escáner en vivo        2. Modo monitor ON/OFF",
+            "  3. Escáner WPS            4. Captura PMKID",
+            "  5. Equipos en mi red      6. Detector de deauth",
+            "  7. Handshake dirigido     8. Beacon spam (mdk4)",
+            "  9. Probe flood (mdk4)    10. Evil Portal (bettercap)",
+            " 11. Karma (bettercap)     12. Mapa de canales",
+            " 13. Historial de redes",
+            "",
+            "SDR (RTL2832)",
+            " 14. Espectro ASCII        15. Espectro en vivo (cascada)",
+            " 16. Registro del entorno  17. Exposición RF",
+            " 18. Vigilancia ELRS 915   19. ADS-B 1090 (aviones)",
+            " 20. Escucha FM con audio  21. Decodificador 433",
+            " 22. Calibrar PPM          23. Grabación IQ",
+            "",
+            "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
+            " 24. reconocimiento        25. auditoria_propia",
+            " 26. entorno_rf            27. vigilancia",
+            "",
+            "SISTEMA",
+            " 28. Comprobadores de driver   29. Instalar herramientas",
+            " 30. Informe de sesión         31. Programador de perfiles",
+            " 32. Sincronizar kit Termux    33. Editar configuración",
+            "  0. Salir",
+        ]))
+        try:
+            op = input("Opción: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        os.makedirs(cfg["carpeta_capturas"], exist_ok=True)
+        log = lambda m: print("   " + m)  # noqa: E731
+        try:
+            if op == "0":
+                return 0
+            elif op == "1":
+                print(escaner_vivo(cfg))
+            elif op == "2":
+                wifi = detectar_wifi(cfg)
+                accion = "off" if wifi["monitor"] else "on"
+                print(paso_wifi_monitor(cfg, {"accion": accion}, log))
+            elif op == "3":
+                print(paso_wifi_wps(cfg, {"segundos": 30}, log))
+            elif op == "4":
+                print(paso_wifi_pmkid(cfg, {"segundos": 60}, log))
+            elif op == "5":
+                print(paso_wifi_arp(cfg, {}, log))
+            elif op == "6":
+                print(paso_wifi_detector_deauth(cfg, {"segundos": 120}, log))
+            elif op == "7":
+                bssid = input("BSSID de tu red: ").strip()
+                canal = input("Canal: ").strip()
+                print(paso_wifi_handshake(
+                    cfg, {"bssid": bssid, "canal": canal, "segundos": 180}, log))
+            elif op == "8":
+                print(paso_wifi_mdk4(cfg, {"segundos": 30}, log, "b", "beacon spam"))
+            elif op == "9":
+                print(paso_wifi_mdk4(cfg, {"segundos": 30}, log, "p", "probe flood"))
+            elif op == "10":
+                print(paso_wifi_bettercap(cfg, {"segundos": 120}, log, "portal"))
+            elif op == "11":
+                print(paso_wifi_bettercap(cfg, {"segundos": 120}, log, "karma"))
+            elif op == "12":
+                print("Escaneando 30 s para el mapa...")
+                print(escaner_vivo(cfg, segundos=30))
+                ruta = _ruta_historial(cfg)
+                redes = []
+                if os.path.exists(ruta):
+                    with open(ruta, encoding="utf-8", errors="ignore") as f:
+                        next(f, None)
+                        for ln in f:
+                            c = ln.strip().split(",")
+                            if len(c) >= 6:
+                                redes.append({"canal": int(c[3]),
+                                              "senal": int(c[4])})
+                print(caja("MAPA DE CANALES", mapa_canales(redes)))
+            elif op == "13":
+                print(caja("HISTORIAL DE REDES", resumen_historial(cfg)))
+            elif op == "14":
+                banda = input(f"Banda {list(BANDAS_SDR)}: ").strip().lower() or "fm"
+                print(espectro_ascii(cfg, banda, log))
+            elif op == "15":
+                banda = input(f"Banda {list(BANDAS_SDR)}: ").strip().lower() or "fm"
+                print(espectro_vivo(cfg, banda))
+            elif op == "16":
+                print(paso_sdr_registro(cfg, {"perfil": "rapido"}, log))
+            elif op == "17":
+                print(paso_sdr_exposicion(cfg, {}, log))
+            elif op == "18":
+                print(paso_sdr_elrs(cfg, {"segundos": 30}, log))
+            elif op == "19":
+                print(paso_sdr_adsb(cfg, {"segundos": 60}, log))
+            elif op == "20":
+                freq = input(f"Frecuencia FM MHz [{cfg.get('freq_fm_mhz', 98.5)}]: ").strip()
+                print(paso_sdr_fm(cfg, {"freq_mhz": float(freq) if freq else cfg.get("freq_fm_mhz", 98.5),
+                                        "segundos": 60}, log))
+            elif op == "21":
+                print(paso_sdr_433(cfg, {"segundos": 60}, log))
+            elif op == "22":
+                print(calibrar_ppm(cfg))
+            elif op == "23":
+                freq = input("Frecuencia MHz [915]: ").strip()
+                print(paso_sdr_iq(cfg, {"freq_mhz": float(freq) if freq else 915,
+                                        "segundos": 10}, log))
+            elif op in ("24", "25", "26", "27"):
+                nombre = ["reconocimiento", "auditoria_propia",
+                          "entorno_rf", "vigilancia"][int(op) - 24]
+                ejecutar_perfil(cfg, nombre)
+            elif op == "28":
+                mostrar_drivers(cfg)
+            elif op == "29":
+                instalar(cfg)
+            elif op == "30":
+                print(generar_informe(cfg))
+            elif op == "31":
+                print(programador(cfg))
+            elif op == "32":
+                print(sincronizar_kit(cfg))
+            elif op == "33":
+                guardar_config(cfg)
+                editor = os.environ.get("EDITOR", "nano")
+                subprocess.run([editor, CONFIG_PATH])
+                cfg = cargar_config()
+            else:
+                print("Opción no válida.")
+            if op != "33":  # el editor ya ocupó la pantalla
+                input("\nEnter para volver al menú...")
+        except KeyboardInterrupt:
+            print("\nInterrumpido; vuelvo al menú.")
+
+
+# ---------------------------------------------------------------- autoprueba
+
+def probar():
+    fallos = []
+
+    def check(nombre, cond):
+        print(f"  {'[OK]' if cond else '[FALLO]'} {nombre}")
+        if not cond:
+            fallos.append(nombre)
+
+    print("Autoprueba panel-pc v2 (sin hardware):")
+    cfg = cargar_config()
+    check("config carga con 4 perfiles", len(cfg["perfiles"]) == 4)
+    check("todos los pasos de perfiles existen",
+          all(p["tipo"] in PASOS
+              for perfil in cfg["perfiles"].values()
+              for p in perfil["pasos"]))
+    check("bandas SDR definidas", set(BANDAS_SDR) == {"fm", "433", "868", "915", "gsm"})
+    check("caja ASCII", caja("X", ["hola"]).count("\n") == 4)
+    check("barra ASCII", barra(5, 10) == "[###############...............]")
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+        valores = ["-60.0"] * 40
+        valores[20] = "-20.0"
+        f.write("2026-12-11, 15:00:00, 88000000, 108000000, 500000, 1, "
+                + ", ".join(valores) + "\n")
+        ruta = f.name
+    puntos = leer_rtl_power(ruta)
+    os.unlink(ruta)
+    check("lectura rtl_power sintética", len(puntos) == 40)
+    pico = max(puntos, key=lambda p: p[1])
+    check("pico sintético en 98 MHz", abs(pico[0] / 1e6 - 98.0) < 0.1)
+    # v2: distro, instalador, comprobadores, métricas, gráfica braille
+    distro_id, _ = detectar_distro()
+    check("distro detectada", isinstance(distro_id, str) and distro_id)
+    _, paquetes = comando_instalacion()
+    check("lista de paquetes apt", "rtl-sdr" in paquetes
+          and "aircrack-ng" in paquetes)
+    check("paquetes kali incluyen kismet", "kismet" in PAQUETES["kali"])
+    check("paquetes ubuntu sin kismet", "kismet" not in PAQUETES["ubuntu"])
+    for nombre, funcion in COMPROBADORES:
+        res = funcion(cfg)
+        check(f"comprobador {nombre} degrada sin hardware",
+              isinstance(res, list) and len(res) > 0
+              and all(est in MARCA for est, _ in res))
+    cpu = leer_cpu()
+    check("lectura /proc/stat", "cpu" in cpu)
+    uso = uso_cpu(cpu, leer_cpu())
+    check("cálculo uso CPU", all(0 <= v <= 100 for v in uso.values()))
+    mem = leer_memoria()
+    check("lectura memoria", mem["total"] > 0)
+    check("lectura red", isinstance(leer_red(), dict))
+    check("lectura procesos", len(leer_procesos(3)) > 0)
+    graf = grafica_braille([0, 25, 50, 75, 100] * 4, ancho=10, alto=3,
+                           maximo=100)
+    check("gráfica braille dimensiones",
+          len(graf) == 3 and all(len(f) == 10 for f in graf))
+    check("gráfica braille pinta puntos",
+          any(ch != "⠀" for fila in graf for ch in fila))
+    check("limpiar_pantalla activo por defecto",
+          cfg.get("limpiar_pantalla") is True)
+    # propuestas complementarias 1-17
+    csv_sintetico = (
+        "BSSID, First time seen, Last time seen, channel, Speed, Privacy, "
+        "Cipher, Authentication, Power, # beacons, # IV, LAN IP, ID-length, ESSID, Key\n"
+        "AA:BB:CC:DD:EE:FF, 2026-12-11 15:00:00, 2026-12-11 15:01:00, 6, 130, "
+        "WPA2, CCMP, PSK, -45, 100, 0, 0.0.0.0, 7, MiRed, \n"
+        "11:22:33:44:55:66, 2026-12-11 15:00:00, 2026-12-11 15:01:00, 1, 54, "
+        "OPN, , , -80, 50, 0, 0.0.0.0, 5, Libre, \n")
+    redes = parsear_airodump_csv(csv_sintetico)
+    check("1 escáner: parseo airodump", len(redes) == 2
+          and redes[0]["ssid"] == "MiRed" and redes[0]["canal"] == 6)
+    check("2 handshake: detección texto",
+          detectar_handshake_texto("WPA (1 handshake, with PMKID)")
+          and not detectar_handshake_texto("WPA (0 handshake)"))
+    check("3-4 pasos mdk4/bettercap registrados",
+          all(t in PASOS for t in ("wifi_beacon_spam", "wifi_probe_flood",
+                                   "wifi_evil_portal", "wifi_karma")))
+    mapa = mapa_canales(redes)
+    check("5 mapa de canales", len(mapa) == 14 and "1 redes" in mapa[5])
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as tmp:
+        cfg_tmp = dict(cfg, carpeta_capturas=tmp)
+        check("6 historial: registrar", registrar_redes(cfg_tmp, redes) == 2)
+        check("6 historial: resumen",
+              "2 redes distintas" in resumen_historial(cfg_tmp)[0])
+        check("14 informe: se genera",
+              os.path.exists(generar_informe(cfg_tmp).split(": ")[-1]))
+        # 17 sincronizar: kit con un registro extra
+        kit = os.path.join(tmp, "kit")
+        os.makedirs(kit)
+        with open(os.path.join(kit, "historial-redes.csv"), "w") as f:
+            f.write("fecha,bssid,ssid,canal,senal,cifrado\n"
+                    "2026-12-10 10:00:00,99:88:77:66:55:44,Otra,11,-60,WPA2\n")
+        cfg_sync = dict(cfg_tmp, carpeta_kit_termux=kit)
+        res_sync = sincronizar_kit(cfg_sync)
+        with open(os.path.join(tmp, "historial-redes.csv")) as f:
+            fusionado = f.read()
+        check("17 sincronizar kit fusiona sin duplicar",
+              "Otra" in fusionado and "MiRed" in fusionado
+              and fusionado.count("MiRed") == 1)
+    fila = fila_cascada([(88e6 + i * 1e5, -60 + (30 if i == 32 else 0))
+                         for i in range(64)])
+    check("7 cascada: fila con pico", len(fila) == 64 and "@" in fila)
+    avion = parsear_sbs("MSG,3,1,1,ABC123,1,2026/12/11,15:00:00.000,"
+                        "2026/12/11,15:00:00.000,AMX123,35000,450,90,"
+                        "19.43,-99.13,,,,,,0")
+    check("8 ADS-B: parseo SBS", avion is not None
+          and avion["icao"] == "ABC123" and avion["vuelo"] == "AMX123")
+    check("9-10 pasos FM/433 registrados",
+          "sdr_fm" in PASOS and "sdr_433" in PASOS)
+    disp = parsear_rtl433('{"model": "Acurite-606TX", "id": 123, '
+                          '"temperature_C": 21.5}')
+    check("10 rtl_433: parseo JSON", disp is not None
+          and disp["model"] == "Acurite-606TX")
+    puntos_ppm = [(98.5e6 + d, -60 + max(0, 40 - abs(d) / 5000))
+                  for d in range(-200000, 200001, 5000)]
+    ppm = centroide_ppm(puntos_ppm, 98.5e6)
+    check("11 PPM: centroide exacto en sintético",
+          ppm is not None and abs(ppm) < 5)
+    check("12 paso IQ registrado", "sdr_iq" in PASOS)
+    check("13 temperaturas degrada", isinstance(leer_temperaturas(), dict))
+    from datetime import datetime as _dt, timedelta as _td
+    ahora = _dt(2026, 12, 11, 23, 5)
+    check("15 programador: cada_minutos",
+          toca_correr({"cada_minutos": 60}, ahora, None)
+          and not toca_correr({"cada_minutos": 60}, ahora,
+                              ahora - _td(minutes=30)))
+    check("15 programador: hora",
+          toca_correr({"hora": "23:00"}, ahora, None)
+          and not toca_correr({"hora": "23:00"},
+                              _dt(2026, 12, 11, 22, 0), None))
+    check("16 notificaciones sin configurar degrada",
+          "sin configurar" in notificar(cfg, "prueba"))
+    wifi, sdr = estado(cfg)
+    check("estado sin hardware degrada", isinstance(wifi, dict)
+          and isinstance(sdr, dict))
+    check("perfil desconocido devuelve 1",
+          ejecutar_perfil(cfg, "no-existe", confirmar=False) == 1)
+    print(f"\nResultado: {'TODO VERDE' if not fallos else 'FALLOS: ' + str(fallos)}")
+    return 0 if not fallos else 1
+
+
+def main(argv):
+    cfg = cargar_config()
+    if len(argv) > 1:
+        cmd = argv[1].lower()
+        if cmd == "estado":
+            estado(cfg)
+            return 0
+        if cmd == "drivers":
+            return mostrar_drivers(cfg)
+        if cmd == "instalar":
+            return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "perfiles":
+            for nombre, p in cfg["perfiles"].items():
+                print(f"{nombre:18} {p.get('descripcion', '')} "
+                      f"({len(p.get('pasos', []))} pasos)")
+            return 0
+        if cmd == "perfil" and len(argv) > 2:
+            return ejecutar_perfil(cfg, argv[2],
+                                   confirmar="--si" not in argv)
+        if cmd == "menu":
+            return menu(cfg)
+        if cmd == "probar":
+            return probar()
+        print(__doc__)
+        return 2
+    if sys.stdout.isatty():
+        return tui(cfg)
+    return menu(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
