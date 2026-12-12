@@ -2177,19 +2177,7 @@ def frecuencias_entorno(cfg, limite=30):
     Lee registro-entorno-rf.csv (junto al panel o en capturas/), agrupa
     por frecuencia y devuelve las más fuertes con servicio y última vez.
     """
-    import csv as _csv
-    rutas = [os.path.join(BASE, "registro-entorno-rf.csv"),
-             os.path.join(cfg["carpeta_capturas"], "registro-entorno-rf.csv")]
-    filas = []
-    for ruta in rutas:
-        if os.path.exists(ruta):
-            try:
-                with open(ruta, newline="", encoding="utf-8") as f:
-                    filas = list(_csv.DictReader(f))
-            except OSError:
-                filas = []
-            if filas:
-                break
+    filas = _filas_registro(cfg)
     if not filas:
         return []
     picos = []
@@ -2378,6 +2366,7 @@ def cascada_color(cfg, banda="fm", log=print):
 
 def _filas_registro(cfg):
     import csv as _csv
+    filas = []
     for ruta in (os.path.join(BASE, "registro-entorno-rf.csv"),
                  os.path.join(cfg["carpeta_capturas"],
                               "registro-entorno-rf.csv")):
@@ -2385,11 +2374,26 @@ def _filas_registro(cfg):
             try:
                 with open(ruta, newline="", encoding="utf-8") as f:
                     filas = list(_csv.DictReader(f))
-                if filas:
-                    return filas
             except OSError:
-                pass
-    return []
+                filas = []
+            if filas:
+                break
+    # Señales del live 3D: mismo formato, para que todos los modos
+    # (frecuencias, calor, radar, ocupación, mapa, gemelo) las vean.
+    ruta_s = os.path.join(cfg["carpeta_capturas"], "senales-registro.csv")
+    if os.path.exists(ruta_s):
+        try:
+            with open(ruta_s, newline="", encoding="utf-8") as f:
+                for s in _csv.DictReader(f):
+                    filas.append({
+                        "fecha_hora": s.get("fecha_hora", ""),
+                        "sweep_id": "live3d-" + s.get("fecha_hora", "")[:16],
+                        "freq_mhz": s.get("freq_mhz", ""),
+                        "pico_db": s.get("potencia_db", ""),
+                        "pico_freq_mhz": s.get("freq_mhz", "")})
+        except OSError:
+            pass
+    return filas
 
 
 def mapa_calor_banda_hora(cfg):
