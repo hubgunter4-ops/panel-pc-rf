@@ -3384,12 +3384,13 @@ const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
 'GSM900 bajada':'#ffd166','2 m radioaficionado':'#4dd0e1'};
 function colorServicio(s){return COLORES_SERVICIO[s]||'#9fb4ff';}
 // Constelación 3D del registro: arrastrar rotar · rueda zoom
-let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[];
+let rotX=-0.4,rotY=0.6,zoom=1,arrastrando=false,px=0,py=0,puntos3d=[],velY=0.004,ultimoToque=0;
 const lienzo=document.getElementById('c');
 lienzo.addEventListener('pointerdown',e=>{arrastrando=true;px=e.clientX;py=e.clientY;});
 window.addEventListener('pointerup',()=>arrastrando=false);
 window.addEventListener('pointermove',e=>{if(!arrastrando)return;
-  rotY+=(e.clientX-px)*0.01;rotX+=(e.clientY-py)*0.01;px=e.clientX;py=e.clientY;});
+  velY=(e.clientX-px)*0.01;rotY+=velY;rotX+=(e.clientY-py)*0.01;
+  px=e.clientX;py=e.clientY;ultimoToque=Date.now();});
 lienzo.addEventListener('wheel',e=>{e.preventDefault();
   zoom=Math.max(0.4,Math.min(2.5,zoom*(e.deltaY<0?1.1:0.9)));},{passive:false});
 function proyectar(p,W,H){
@@ -3397,6 +3398,9 @@ function proyectar(p,W,H){
   let x=p.x*cy-p.z*sy,z=p.x*sy+p.z*cy,y=p.y*cx-z*sx;z=p.y*sx+z*cx;
   const esc=340/(340+z)*zoom;return[W/2+x*esc,H/2+y*esc,esc];}
 function dibujarConstelacion(d){
+  // Inercia al soltar + rotación suave en reposo, como el modelo 3D
+  if(!arrastrando){rotY+=velY;velY*=0.95;
+    if(Date.now()-ultimoToque>4000&&Math.abs(velY)<0.004)velY=0.004;}
   const ctx=lienzo.getContext('2d'),W=1100,H=400;ctx.clearRect(0,0,W,H);
   puntos3d=[];
   const ordenadas=[...d.frecuencias].sort((a,b)=>b.pico_db-a.pico_db);
