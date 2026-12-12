@@ -3362,6 +3362,33 @@ refrescar();setInterval(refrescar,2000);
     return 0
 
 
+def lanzar_sdrangel(cfg, log=print):
+    """Lanza SDRangel gráfico con el dongle RTL2832.
+
+    Avisa si el dongle está ocupado (rtl_tcp propio/manual) porque
+    SDRangel y el panel no pueden abrirlo a la vez.
+    """
+    ejecutable = shutil.which("sdrangel") or shutil.which("SDRangel")
+    if not ejecutable:
+        return ("SDRangel no está instalado. En Ubuntu: "
+                "sudo apt install sdrangel  (o descarga el AppImage de "
+                "github.com/f4exb/sdrangel/releases). Después vuelve a "
+                "esta opción.")
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado + " Ciérralo y vuelve a lanzar SDRangel."
+    log(f"$ {ejecutable} &")
+    try:
+        subprocess.Popen([ejecutable],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        return f"no se pudo lanzar SDRangel: {e}"
+    return ("SDRangel lanzado. El dongle queda ocupado por SDRangel: "
+            "ciérralo antes de medir con el panel (registro, live, 3D).")
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -3395,6 +3422,7 @@ def menu(cfg):
             " 42. Gemelo digital RF (línea base + anomalías)",
             " 43. Live 3D continuo (terreno espectral)",
             " 44. Localhost visual 3D + listado live (127.0.0.1:8770)",
+            " 45. Lanzar SDRangel (gráfico, usa el dongle)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -3507,6 +3535,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "45":
+                print(lanzar_sdrangel(cfg, log))
             elif op == "44":
                 servidor_web_3d(cfg)
             elif op == "43":
@@ -3782,6 +3812,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "sdrangel":
+            print(lanzar_sdrangel(cfg))
+            return 0
         if cmd == "web3d":
             return servidor_web_3d(cfg)
         if cmd == "live3d":

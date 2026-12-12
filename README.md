@@ -152,6 +152,7 @@ ocupación, NFC) funcionan con los CSV ya guardados.
 | Gemelo digital RF | 42 | — | `python3 main.py gemelo` | acción `gemelo` |
 | Live 3D continuo | 43 | `g` | `python3 main.py live3d` | — |
 | Localhost visual 3D + listado live | 44 | — | `python3 main.py web3d` | — |
+| Lanzar SDRangel | 45 | — | `python3 main.py sdrangel` | — |
 
 Las visuales del submenú 37 (o `visual <nombre> [MHz]`):
 
