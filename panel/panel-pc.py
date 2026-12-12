@@ -1945,6 +1945,11 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("s"), ord("S")):
+                curses.endwin()
+                print(modo_sintonizador(cfg))
+                input("\nEnter para volver al panel...")
+                win.clear()
             elif tecla in (ord("k"), ord("K")):
                 curses.endwin()
                 print(modo_calibracion_rtl(cfg))
@@ -2217,6 +2222,90 @@ def mostrar_frecuencias(cfg, limite=30):
                 lineas)
 
 
+def espectro_zoom(cfg, freq_mhz, ancho_mhz=2.0, log=print):
+    """Espectro ASCII centrado en una frecuencia recibida."""
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    lo = max(24.0, freq_mhz - ancho_mhz / 2)
+    hi = min(1766.0, freq_mhz + ancho_mhz / 2)
+    destino = "/tmp/panel-sintonizador.csv"
+    cmd = ["rtl_power", "-f", f"{lo:.2f}M:{hi:.2f}M:10k", "-g", "40",
+           "-i", "1", "-1", destino]
+    if cfg.get("ppm") is not None:
+        cmd[1:1] = ["-p", str(cfg["ppm"])]
+    log(f"$ {' '.join(cmd)}")
+    codigo, out = correr(cmd, timeout=60)
+    if codigo != 0 or not os.path.exists(destino):
+        return f"rtl_power falló: {out.splitlines()[-1] if out else codigo}"
+    puntos = leer_rtl_power(destino)
+    if not puntos:
+        return "sin datos de espectro"
+    pico = max(puntos, key=lambda p: p[1])
+    return (dibujar_espectro(puntos, f"{freq_mhz:.2f} MHz · "
+                             f"{servicio_rf(freq_mhz)}")
+            + f"\nPico: {pico[1]:.1f} dB en {pico[0]/1e6:.3f} MHz")
+
+
+def accion_sugerida(freq_mhz):
+    """Qué hacer al sintonizar según la banda de la frecuencia recibida."""
+    if 88 <= freq_mhz < 108:
+        return "fm"
+    if 430 <= freq_mhz < 440:
+        return "433"
+    if 1087 <= freq_mhz < 1093:
+        return "adsb"
+    return "espectro"
+
+
+def sintonizar(cfg, freq_mhz, log=print, segundos=60):
+    """Sintoniza una frecuencia recibida y actúa según su banda."""
+    accion = accion_sugerida(freq_mhz)
+    log(f"Sintonizando {freq_mhz:.2f} MHz ({servicio_rf(freq_mhz)}) "
+        f"-> {accion}")
+    if accion == "fm":
+        return paso_sdr_fm(cfg, {"freq_mhz": freq_mhz,
+                                 "segundos": segundos}, log)
+    if accion == "433":
+        return paso_sdr_433(cfg, {"segundos": segundos}, log)
+    if accion == "adsb":
+        return paso_sdr_adsb(cfg, {"segundos": segundos}, log)
+    return espectro_zoom(cfg, freq_mhz, log=log)
+
+
+def modo_sintonizador(cfg, log=print):
+    """Sintonizador por frecuencia recibida: elige del listado y sintoniza."""
+    frecuencias = frecuencias_entorno(cfg, limite=20)
+    if frecuencias:
+        print(caja("SINTONIZADOR · FRECUENCIAS RECIBIDAS", [
+            f"{i:>2}. {e['freq_mhz']:>9.2f} MHz  {e['pico_db']:>6.1f} dB"
+            f"  x{e['veces']}  {e['servicio']}"
+            for i, e in enumerate(frecuencias, 1)]))
+    else:
+        print("Sin registro RF todavía; escribe la frecuencia a mano.")
+    eleccion = input("Número del listado o frecuencia en MHz: ").strip()
+    if not eleccion:
+        return "cancelado"
+    if eleccion.isdigit() and 1 <= int(eleccion) <= len(frecuencias):
+        freq = frecuencias[int(eleccion) - 1]["freq_mhz"]
+    else:
+        try:
+            freq = float(eleccion.replace(",", "."))
+        except ValueError:
+            return f"frecuencia no válida: {eleccion!r}"
+    if not 24 <= freq <= 1766:
+        return f"fuera del rango del dongle (24-1766 MHz): {freq}"
+    print(espectro_zoom(cfg, freq, log=log))
+    accion = accion_sugerida(freq)
+    if accion != "espectro":
+        r = input(f"¿Ejecutar acción de banda ({accion}) 60s? [s/N] ")
+        if r.strip().lower() in ("s", "si", "sí", "y"):
+            return sintonizar(cfg, freq, log=log)
+    return f"sintonizado {freq:.2f} MHz ({servicio_rf(freq)})"
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2242,6 +2331,7 @@ def menu(cfg):
             " 22. Calibrar PPM          23. Grabación IQ",
             " 34. Frecuencias del entorno (listado RF)",
             " 35. Modo calibración RTL (PPM multi-emisora)",
+            " 36. Sintonizador por frecuencia recibida",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2354,6 +2444,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "36":
+                print(modo_sintonizador(cfg, log))
             elif op == "35":
                 print(modo_calibracion_rtl(cfg, log))
             elif op == "34":
@@ -2553,6 +2645,11 @@ def probar():
     check("calibración: detecta emisoras FM fuertes",
           emisoras and emisoras[0][0] == 98.5
           and any(f == 92.5 for f, _ in emisoras))
+    check("sintonizador: acción por banda",
+          accion_sugerida(98.5) == "fm"
+          and accion_sugerida(433.92) == "433"
+          and accion_sugerida(1090) == "adsb"
+          and accion_sugerida(915.2) == "espectro")
     # liberar_dongle: el rtl_tcp propio se detiene; el ajeno solo avisa
     cfg_libre = dict(cfg, rtl_tcp_puerto=0)
     _RTL_TCP_PROCESO[0] = subprocess.Popen(["sleep", "30"])
@@ -2583,6 +2680,18 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "sintonizar":
+            if len(argv) > 2:
+                try:
+                    freq = float(argv[2].replace(",", "."))
+                except ValueError:
+                    print(f"frecuencia no válida: {argv[2]!r}")
+                    return 2
+                print(espectro_zoom(cfg, freq))
+                print(sintonizar(cfg, freq))
+            else:
+                print(modo_sintonizador(cfg))
+            return 0
         if cmd == "calibracion":
             print(modo_calibracion_rtl(cfg))
             return 0

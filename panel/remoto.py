@@ -210,6 +210,8 @@ ACCIONES = {
     "historial": lambda p: accion_historial(),
     "frecuencias": lambda p: panel.mostrar_frecuencias(cfg, limite=40),
     "calibracion": lambda p: capturar(panel.modo_calibracion_rtl, cfg),
+    "sintonizar": lambda p: panel.espectro_zoom(
+        cfg, float(p.get("freq_mhz", 98.5))),
     "informe": lambda p: accion_informe(),
 }
 
