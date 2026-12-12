@@ -21,6 +21,14 @@ Uso:
 Acciones permitidas: estado, drivers, perfiles, perfil, monitor_on,
 monitor_off, escaner, espectro, historial, informe.
 Sincronización: GET/POST /api/csv/<nombre>.csv dentro de capturas/.
+
+Autodetección por red local:
+  * Beacon UDP broadcast al puerto 8766 cada 3 s anunciando el panel,
+    para que el cliente encuentre la IP sin teclearla.
+  * Emparejamiento con código corto de 6 dígitos mostrado en consola
+    (válido 10 minutos, máximo 5 intentos): POST /api/emparejar.
+  * Sesiones: cada cliente se identifica (cabecera X-Cliente) y manda
+    latido (POST /api/latido); GET /api/sesiones lista las vivas.
 """
 
 import contextlib
@@ -32,6 +40,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -49,6 +58,71 @@ def cargar_panel():
 panel = cargar_panel()
 cfg = panel.cargar_config()
 BLOQUEO = threading.Lock()  # una acción a la vez
+PUERTO_BEACON = 8766
+SESIONES = {}  # nombre -> {"ip":..., "ultima_vez": epoch, "acciones": n}
+EMPAREJAMIENTO = {"codigo": None, "caduca": 0, "intentos": 0}
+
+
+def nuevo_codigo_emparejamiento():
+    EMPAREJAMIENTO["codigo"] = f"{secrets.randbelow(1000000):06d}"
+    EMPAREJAMIENTO["caduca"] = time.time() + 600  # 10 minutos
+    EMPAREJAMIENTO["intentos"] = 0
+    return EMPAREJAMIENTO["codigo"]
+
+
+def registrar_sesion(nombre, ip):
+    if not nombre:
+        return
+    sesion = SESIONES.setdefault(nombre, {"ip": ip, "ultima_vez": 0,
+                                          "acciones": 0})
+    sesion["ip"] = ip
+    sesion["ultima_vez"] = time.time()
+    sesion["acciones"] += 1
+
+
+def sesiones_vivas():
+    ahora = time.time()
+    return [{"nombre": n, "ip": s["ip"],
+             "hace_segundos": int(ahora - s["ultima_vez"]),
+             "viva": ahora - s["ultima_vez"] < 90,
+             "acciones": s["acciones"]}
+            for n, s in sorted(SESIONES.items())]
+
+
+def carga_beacon(puerto):
+    return json.dumps({"servicio": "panel-pc-rf", "puerto": puerto,
+                       "equipo": socket.gethostname(),
+                       "version": 1}).encode("utf-8")
+
+
+def hilo_beacon(puerto):
+    """Anuncia el panel por UDP broadcast para la autodetección."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    while True:
+        try:
+            sock.sendto(carga_beacon(puerto),
+                        ("255.255.255.255", PUERTO_BEACON))
+        except OSError:
+            pass
+        time.sleep(3)
+
+
+def hilo_descubrimiento(puerto):
+    """Responde consultas de búsqueda del cliente (unicast de vuelta)."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", PUERTO_BEACON))
+    except OSError:
+        return
+    while True:
+        try:
+            datos, direccion = sock.recvfrom(2048)
+            if json.loads(datos).get("buscar") == "panel-pc-rf":
+                sock.sendto(carga_beacon(puerto), direccion)
+        except (OSError, ValueError, AttributeError):
+            continue
 
 
 def token_remoto():
@@ -207,6 +281,31 @@ class Manejador(BaseHTTPRequestHandler):
         return secrets.compare_digest(
             self.headers.get("X-Token", ""), token_remoto())
 
+    def _emparejar(self, cuerpo):
+        """Código corto de consola -> token. Sin token previo, con límites."""
+        try:
+            datos = json.loads(cuerpo or b"{}")
+            codigo = str(datos.get("codigo", ""))
+            nombre = str(datos.get("nombre", "android"))[:40]
+        except (ValueError, AttributeError):
+            return self._json(400, {"error": "json no válido"})
+        emp = EMPAREJAMIENTO
+        if (not emp["codigo"] or time.time() > emp["caduca"]
+                or emp["intentos"] >= 5):
+            registrar(self.client_address[0], "emparejamiento no disponible")
+            return self._json(403, {"error": "código caducado o agotado; "
+                                            "reinicia el servidor para uno nuevo"})
+        if not secrets.compare_digest(codigo, emp["codigo"]):
+            emp["intentos"] += 1
+            registrar(self.client_address[0],
+                      f"emparejamiento fallido ({emp['intentos']}/5)")
+            return self._json(401, {"error": "código incorrecto"})
+        emp["codigo"] = None  # un solo uso
+        registrar_sesion(nombre, self.client_address[0])
+        registrar(self.client_address[0], f"emparejado: {nombre}")
+        return self._json(200, {"token": token_remoto(),
+                                "salida": f"emparejado como {nombre}"})
+
     def do_GET(self):
         if self.path == "/":
             cuerpo = PAGINA.encode("utf-8")
@@ -216,6 +315,10 @@ class Manejador(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(cuerpo)
             return
+        if self.path == "/api/sesiones":
+            if not self._autorizado():
+                return self._json(401, {"error": "token inválido"})
+            return self._json(200, {"sesiones": sesiones_vivas()})
         if self.path.startswith("/api/csv/"):
             if not self._autorizado():
                 return self._json(401, {"error": "token inválido"})
@@ -234,11 +337,18 @@ class Manejador(BaseHTTPRequestHandler):
         self._json(404, {"error": "ruta no encontrada"})
 
     def do_POST(self):
+        largo = int(self.headers.get("Content-Length", 0))
+        cuerpo = self.rfile.read(largo) if largo else b""
+        if self.path == "/api/emparejar":
+            return self._emparejar(cuerpo)
         if not self._autorizado():
             registrar(self.client_address[0], "POST sin token válido")
             return self._json(401, {"error": "token inválido"})
-        largo = int(self.headers.get("Content-Length", 0))
-        cuerpo = self.rfile.read(largo) if largo else b""
+        registrar_sesion(self.headers.get("X-Cliente", ""),
+                         self.client_address[0])
+        if self.path == "/api/latido":
+            return self._json(200, {"salida": "latido registrado",
+                                    "sesiones": sesiones_vivas()})
         if self.path.startswith("/api/csv/"):
             ruta = ruta_csv(self.path[len("/api/csv/"):])
             if not ruta:
@@ -285,14 +395,21 @@ def ip_local():
 def servir():
     puerto = int(cfg.get("remoto_puerto", 8765))
     servidor = ThreadingHTTPServer(("0.0.0.0", puerto), Manejador)
+    threading.Thread(target=hilo_beacon, args=(puerto,), daemon=True).start()
+    threading.Thread(target=hilo_descubrimiento, args=(puerto,),
+                     daemon=True).start()
+    codigo = nuevo_codigo_emparejamiento()
     print(panel.caja("CONTROL REMOTO — ANDROID → UBUNTU", [
         f"En el teléfono abre:  http://{ip_local()}:{puerto}/",
-        f"Token: {token_remoto()}",
+        f"Código de emparejamiento (10 min): {codigo}",
+        "  En Termux: cliente-remoto.py emparejar " + codigo,
+        f"Token (alternativa manual): {token_remoto()}",
         "",
+        "Autodetección activa: beacon UDP en el puerto 8766.",
         "Acciones: " + ", ".join(ACCIONES),
         "Sincronización CSV: /api/csv/<nombre>.csv",
         "Solo red local. Ctrl+C para detener.",
-    ]))
+    ]), flush=True)
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
@@ -344,6 +461,22 @@ def probar():
     comprobar("bajar csv -> contenido íntegro", codigo == 200 and cuerpo == "a,b\n1,2\n")
     codigo, _ = pedir("/api/csv/../panel-pc-config.json", token=tok)
     comprobar("ruta con ../ rechazada", codigo in (400, 404))
+    codigo_emp = nuevo_codigo_emparejamiento()
+    codigo, _ = pedir("/api/emparejar", {"codigo": "000000", "nombre": "prueba"})
+    comprobar("emparejar con código malo -> 401", codigo == 401)
+    codigo, cuerpo = pedir("/api/emparejar",
+                           {"codigo": codigo_emp, "nombre": "prueba"})
+    comprobar("emparejar con código bueno -> token",
+              codigo == 200 and tok in cuerpo)
+    codigo, _ = pedir("/api/emparejar",
+                      {"codigo": codigo_emp, "nombre": "prueba"})
+    comprobar("código de un solo uso -> 403", codigo == 403)
+    codigo, cuerpo = pedir("/api/sesiones", token=tok)
+    comprobar("sesiones lista la emparejada",
+              codigo == 200 and "prueba" in cuerpo)
+    carga = json.loads(carga_beacon(puerto))
+    comprobar("beacon anuncia servicio y puerto",
+              carga["servicio"] == "panel-pc-rf" and carga["puerto"] == puerto)
     servidor.shutdown()
     print("\nResultado:", "TODO VERDE" if not fallos else f"FALLOS: {fallos}")
     return 1 if fallos else 0

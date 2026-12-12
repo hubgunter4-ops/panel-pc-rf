@@ -64,8 +64,18 @@ En la PC:
 python3 main.py servidor
 ```
 
-Muestra la URL local y el token. Desde el teléfono, en la misma red WiFi,
-abre esa URL en el navegador (botones de acciones) o usa el cliente Termux:
+Muestra la URL local, el token y un código de emparejamiento de 6 dígitos.
+El servidor se anuncia solo en la red local (beacon UDP puerto 8766), así
+que desde Termux basta:
+
+```bash
+python3 cliente-remoto.py emparejar <codigo> [nombre]
+python3 cliente-remoto.py buscar      # encuentra el panel sin teclear IP
+python3 cliente-remoto.py sesiones    # sesiones conectadas y su estado
+```
+
+O desde el teléfono, en la misma red WiFi, abre esa URL en el navegador
+(botones de acciones) o usa el cliente Termux:
 
 ```bash
 python3 cliente-remoto.py configurar <ip-de-la-pc> <token>
