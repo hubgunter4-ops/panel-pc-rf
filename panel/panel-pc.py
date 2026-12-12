@@ -3468,8 +3468,9 @@ function dibujarConstelacion(d){
   ctx.fillStyle='#7f96ad';ctx.font='11px monospace';
   ctx.fillText('constelación · ángulo frecuencia · radio potencia · altura recencia · arrastrar rotar · rueda zoom',40,24);
 }
+let ultimosDatos={frecuencias:[],capas:[],senales:[],aviones:[],dispositivos:[],correlaciones:[]};
 async function refrescar(){
-  const d=await(await fetch('/api/datos')).json();
+  const d=await(await fetch('/api/datos')).json();ultimosDatos=d;
   document.getElementById('reloj').textContent=new Date().toLocaleTimeString();
   document.getElementById('k-capas').textContent=d.capas.length;
   document.getElementById('k-freq').textContent=d.frecuencias.length;
@@ -3545,6 +3546,37 @@ async function refrescar(){
   document.getElementById('disp').innerHTML=
    d.dispositivos.map(x=>`<li>${x.modelo} <span class="id">#${x.id}</span> x${x.veces} · ${x.ultimo_dato||''}</li>`).join('')||'<li>sin dispositivos</li>';
 }
+
+// Cada modelo usable: clic selecciona y analiza
+function seleccionar(texto){document.getElementById('analisis').textContent=texto;}
+document.getElementById('radar').addEventListener('click',e=>{
+  const r=e.target.getBoundingClientRect();
+  const x=(e.clientX-r.left)/r.width*420,y=(e.clientY-r.top)/r.height*300;
+  let mejor=null,dist=1e9;
+  ultimosDatos.frecuencias.forEach(f=>{
+    const a=(Math.log10(Math.max(24,f.freq_mhz))-Math.log10(24))/
+      (Math.log10(1766)-Math.log10(24))*Math.PI*2-Math.PI/2;
+    const rad=30+Math.min(1,f.pico_db/70)*105;
+    const dx=210+Math.cos(a)*rad-x,dy=150+Math.sin(a)*rad-y;
+    const dd=dx*dx+dy*dy;if(dd<dist){dist=dd;mejor=f;}});
+  if(mejor)seleccionar(`Radar → ${mejor.freq_mhz.toFixed(2)} MHz · ${mejor.pico_db.toFixed(1)} dB · ${mejor.servicio} · vista x${mejor.veces}`);});
+document.getElementById('espectro').addEventListener('click',e=>{
+  const r=e.target.getBoundingClientRect();
+  const x=(e.clientX-r.left)/r.width*1100;
+  const lo=Math.log10(24),hi=Math.log10(1766);
+  const freq=10**(lo+(x-40)/1020*(hi-lo));
+  let mejor=null,dist=1e9;
+  ultimosDatos.frecuencias.forEach(f=>{
+    const dd=Math.abs(Math.log10(f.freq_mhz)-Math.log10(freq));
+    if(dd<dist){dist=dd;mejor=f;}});
+  if(mejor)seleccionar(`Espectro → ${mejor.freq_mhz.toFixed(2)} MHz · ${mejor.pico_db.toFixed(1)} dB · ${mejor.servicio}`);});
+document.getElementById('adsb').addEventListener('click',e=>{
+  const conPos=(ultimosDatos.aviones||[]).filter(a=>a.lat&&a.lon);
+  if(!conPos.length){seleccionar('ADS-B → sin aviones: arranca dump1090 (menú 19)');return;}
+  const a=conPos[0];
+  seleccionar(`ADS-B → ICAO ${a.hex||'?'} ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt`);});
+lienzo.addEventListener('dblclick',()=>{rotX=-0.4;rotY=0.6;zoom=1;
+  seleccionar('Constelación → vista reiniciada');});
 const ACCIONES=['frecuencias','gemelo','mapa','dispositivos','nfc','ocupacion','radar','calor'];
 document.getElementById('acciones').innerHTML=ACCIONES.map(a=>
  `<button onclick="accion('${a}')" style="background:#14202e;color:#ffb454;border:1px solid #334;padding:6px 12px;margin:3px;cursor:pointer;font-family:monospace">${a}</button>`).join('');
