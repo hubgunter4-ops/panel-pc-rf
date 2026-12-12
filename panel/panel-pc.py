@@ -1945,6 +1945,10 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("l"), ord("L")):
+                curses.endwin()
+                dashboard_live(cfg)
+                win.clear()
             elif tecla in (ord("v"), ord("V")):
                 curses.endwin()
                 print(modo_visuales_rtl(cfg))
@@ -2642,6 +2646,114 @@ def ejecutar_visual(cfg, nombre, freq_mhz=None, log=print):
     return f"visual desconocida: {nombre} (usa {', '.join(VISUALES_RTL)})"
 
 
+def dashboard_live(cfg):
+    """Dashboard modo live: espectro + cascada + frecuencias en vivo.
+
+    Teclas: b cambiar banda · q salir. Actualiza con rtl_power continuo.
+    """
+    import curses
+    import threading
+    if not shutil.which("rtl_power"):
+        return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
+    estado = {"banda": "fm", "puntos": [], "cascada": [], "error": "",
+              "seguir": True, "actualizado": None}
+
+    def barrer():
+        while estado["seguir"]:
+            lo, hi, _ = BANDAS_SDR[estado["banda"]]
+            destino = "/tmp/panel-live.csv"
+            cmd = ["rtl_power", "-f",
+                   f"{lo/1e6:.0f}M:{hi/1e6:.0f}M:100k", "-g", "40",
+                   "-i", "1", "-1", destino]
+            if cfg.get("ppm") is not None:
+                cmd[1:1] = ["-p", str(cfg["ppm"])]
+            codigo, out = correr(cmd, timeout=60)
+            if codigo != 0 or not os.path.exists(destino):
+                estado["error"] = out.splitlines()[-1] if out else "rtl_power falló"
+                time.sleep(2)
+                continue
+            puntos = leer_rtl_power(destino)
+            if puntos:
+                estado["puntos"] = puntos
+                estado["cascada"] = (estado["cascada"] + [puntos])[-12:]
+                estado["actualizado"] = time.time()
+                estado["error"] = ""
+
+    def principal(win):
+        curses.curs_set(0)
+        win.timeout(250)
+        hilo = threading.Thread(target=barrer, daemon=True)
+        hilo.start()
+        bandas = list(BANDAS_SDR)
+        while True:
+            tecla = win.getch()
+            if tecla in (ord("q"), ord("Q")):
+                estado["seguir"] = False
+                return 0
+            if tecla in (ord("b"), ord("B")):
+                i = bandas.index(estado["banda"])
+                estado["banda"] = bandas[(i + 1) % len(bandas)]
+                estado["cascada"] = []
+            alto, ancho = win.getmaxyx()
+            win.erase()
+            lo, hi, titulo = BANDAS_SDR[estado["banda"]]
+            try:
+                win.addstr(0, 1, f"DASHBOARD LIVE · {titulo} "
+                                 f"({lo/1e6:.0f}-{hi/1e6:.0f} MHz) · "
+                                 f"PPM {cfg.get('ppm')} · b banda · q salir",
+                           curses.A_BOLD)
+                puntos = estado["puntos"]
+                if estado["error"]:
+                    win.addstr(2, 1, f"[!] {estado['error']}"[:ancho - 2])
+                if puntos:
+                    dbs = [db for _, db in puntos]
+                    piso, techo = min(dbs), max(dbs)
+                    cols = max(10, ancho - 34)
+                    grupo = max(1, len(dbs) // cols)
+                    barras = [max(dbs[i:i + grupo])
+                              for i in range(0, len(dbs), grupo)][:cols]
+                    for nivel in range(8, 0, -1):
+                        umbral = piso + (techo - piso) * nivel / 8
+                        fila = "".join("#" if db >= umbral else " "
+                                       for db in barras)
+                        win.addstr(2 + 8 - nivel, 1, fila[:ancho - 2])
+                    pico = max(puntos, key=lambda p: p[1])
+                    win.addstr(11, 1, f"Pico {pico[1]:.1f} dB en "
+                                      f"{pico[0]/1e6:.2f} MHz "
+                                      f"({servicio_rf(pico[0]/1e6)})")
+                    y = 13
+                    for fila_puntos in estado["cascada"]:
+                        fdbs = [db for _, db in fila_puntos]
+                        grupo = max(1, len(fdbs) // cols)
+                        celdas = [max(fdbs[i:i + grupo])
+                                  for i in range(0, len(fdbs), grupo)][:cols]
+                        linea = "".join(
+                            " .:-=+*#%@"[max(0, min(9, int(
+                                (db - piso) / max(1, techo - piso) * 9)))]
+                            for db in celdas)
+                        if y < alto - 8:
+                            win.addstr(y, 1, linea[:ancho - 2])
+                        y += 1
+                frecuencias = frecuencias_entorno(cfg, limite=5)
+                y = alto - 7
+                win.addstr(y, 1, "Frecuencias del entorno:", curses.A_BOLD)
+                for i, e in enumerate(frecuencias):
+                    win.addstr(y + 1 + i, 1,
+                               f"  {e['freq_mhz']:>9.2f} MHz "
+                               f"{e['pico_db']:>6.1f} dB  {e['servicio']}"
+                               [:ancho - 2])
+                if not frecuencias:
+                    win.addstr(y + 1, 1, "  sin registro RF todavía")
+            except curses.error:
+                pass
+            win.refresh()
+
+    return curses.wrapper(principal)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -2669,6 +2781,7 @@ def menu(cfg):
             " 35. Modo calibración RTL (PPM multi-emisora)",
             " 36. Sintonizador por frecuencia recibida",
             " 37. Visuales RTL (cascada, calor, radar, IQ…)",
+            " 38. Dashboard modo live (espectro + cascada en vivo)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2781,6 +2894,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "38":
+                dashboard_live(cfg)
             elif op == "37":
                 print(modo_visuales_rtl(cfg, log))
             elif op == "36":
@@ -3026,6 +3141,8 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "live":
+            return dashboard_live(cfg)
         if cmd == "visual":
             if len(argv) > 2:
                 freq = None
