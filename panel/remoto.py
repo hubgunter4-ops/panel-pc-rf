@@ -208,6 +208,7 @@ ACCIONES = {
     "escaner": accion_escaner,
     "espectro": accion_espectro,
     "historial": lambda p: accion_historial(),
+    "frecuencias": lambda p: panel.mostrar_frecuencias(cfg, limite=40),
     "informe": lambda p: accion_informe(),
 }
 

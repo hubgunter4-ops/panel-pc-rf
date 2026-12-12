@@ -599,6 +599,9 @@ def espectro_ascii(cfg, banda, log):
         return f"banda desconocida: {banda} (usa {', '.join(BANDAS_SDR)})"
     if not shutil.which("rtl_power"):
         return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     ini, fin, nombre = BANDAS_SDR[banda]
     destino = os.path.join(cfg["carpeta_capturas"],
                            f"espectro-{banda}-"
@@ -689,6 +692,33 @@ def asegurar_rtl_tcp(cfg, log):
     log("[!] rtl_tcp arrancó pero no responde; revisa que el dongle "
         "esté conectado y libre (ningún rtl_power/dump1090 usándolo)")
     return False
+
+
+def liberar_dongle(cfg):
+    """Libera el dongle para pasos que lo abren directo (rtl_power, etc.).
+
+    Si el rtl_tcp lo arrancó el panel, lo detiene y devuelve None.
+    Si responde un rtl_tcp ajeno (manual), devuelve el aviso para abortar
+    con mensaje claro en vez de que rtl_power falle sin explicar.
+    """
+    proc = _RTL_TCP_PROCESO[0]
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        _RTL_TCP_PROCESO[0] = None
+        return None
+    _RTL_TCP_PROCESO[0] = None
+    try:
+        with socket.create_connection(
+                (cfg["rtl_tcp_host"], cfg["rtl_tcp_puerto"]), timeout=1):
+            return ("un rtl_tcp manual está ocupando el dongle en "
+                    f"{cfg['rtl_tcp_host']}:{cfg['rtl_tcp_puerto']}; "
+                    "ciérralo (Ctrl+C en su terminal) y reintenta")
+    except OSError:
+        return None
 
 
 def paso_sdr_externo(cfg, paso, log, script, args):
@@ -968,6 +998,9 @@ def espectro_vivo(cfg, banda="fm"):
         return f"banda desconocida: {banda}"
     if not shutil.which("rtl_power"):
         return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     ini, fin, nombre = BANDAS_SDR[banda]
     print(caja(f"ESPECTRO EN VIVO — {nombre} (Ctrl+C para salir)", []))
     filas = 0
@@ -1008,6 +1041,9 @@ def paso_sdr_adsb(cfg, paso, log):
     if not binario:
         return ("dump1090 no está instalado: opción instalar "
                 "(paquete dump1090-mutability)")
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     cmd = ["timeout", str(seg), binario, "--net", "--quiet"]
     log(f"$ {' '.join(cmd)}  (aviones en http://localhost:8080)")
     correr(cmd, timeout=seg + 15)
@@ -1022,6 +1058,9 @@ def paso_sdr_fm(cfg, paso, log):
         return "rtl_fm no está instalado (paquete rtl-sdr)"
     if not shutil.which("aplay"):
         return "aplay no está instalado (paquete alsa-utils)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     ppm = f" -p {cfg['ppm']}" if cfg.get("ppm") is not None else ""
     orden = (f"timeout {seg} rtl_fm -f {freq}M -M wbfm -s 200k -r 48k"
              f"{ppm} - | aplay -r 48000 -f S16_LE -t raw -q")
@@ -1046,6 +1085,9 @@ def paso_sdr_433(cfg, paso, log):
     seg = int(paso.get("segundos", 60))
     if not shutil.which("rtl_433"):
         return "rtl_433 no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     cmd = ["timeout", str(seg), "rtl_433", "-f", "433.92M", "-F", "json"]
     if cfg.get("ppm") is not None:
         cmd += ["-p", str(cfg["ppm"])]
@@ -1082,6 +1124,9 @@ def calibrar_ppm(cfg, freq_mhz=None):
     freq = float(freq_mhz or cfg.get("freq_fm_mhz", 98.5))
     if not shutil.which("rtl_power"):
         return "rtl_power no está instalado (opción instalar)"
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     destino = "/tmp/panel-ppm.csv"
     cmd = ["rtl_power", "-f", f"{freq-0.5:.1f}M:{freq+0.5:.1f}M:5k",
            "-g", "40", "-i", "1", "-1", destino]
@@ -1106,6 +1151,9 @@ def paso_sdr_iq(cfg, paso, log):
     destino = os.path.join(
         cfg["carpeta_capturas"],
         f"iq-{freq:.0f}mhz-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".cu8")
+    ocupado = liberar_dongle(cfg)
+    if ocupado:
+        return ocupado
     cmd = ["timeout", str(seg), "rtl_sdr", "-f", f"{freq}M",
            "-s", "2.4M", "-g", "40", destino]
     if cfg.get("ppm") is not None:
@@ -1801,6 +1849,11 @@ def tui(cfg):
                 print(espectro_vivo(cfg, "fm"))
                 input("\nEnter para volver al panel...")
                 win.clear()
+            elif tecla in (ord("f"), ord("F")):
+                curses.endwin()
+                print(mostrar_frecuencias(cfg, limite=40))
+                input("\nEnter para volver al panel...")
+                win.clear()
 
             alto, ancho = win.getmaxyx()
             if alto < 24 or ancho < 90:
@@ -1922,8 +1975,25 @@ def tui(cfg):
                 texto(win, y0 + 1 + i, x0 + 2, MARCA[est], C[est])
                 texto(win, y0 + 1 + i, x0 + 10, txt, 0, col_der - 12)
 
-            # --- panel perfiles + herramientas
+            # --- panel RF: frecuencias recibidas en el entorno
             y0 = y0 + h_sdr
+            frecuencias = frecuencias_entorno(cfg, limite=5)
+            h_rf = 3 + max(1, len(frecuencias))
+            dibujar_panel(win, y0, x0, h_rf, col_der,
+                          "rf · frecuencias del entorno [f]", C["borde"])
+            if frecuencias:
+                for i, e in enumerate(frecuencias):
+                    texto(win, y0 + 1 + i, x0 + 2,
+                          f"{e['freq_mhz']:>9.2f} MHz  {e['pico_db']:>6.1f} dB"
+                          f"  x{e['veces']}  {e['servicio']}",
+                          0, col_der - 4)
+            else:
+                texto(win, y0 + 1, x0 + 2,
+                      "sin registro RF: corre entorno_rf", C["aviso"],
+                      col_der - 4)
+
+            # --- panel perfiles + herramientas
+            y0 = y0 + h_rf
             h_perf = 3 + len(cfg["perfiles"]) + 2
             dibujar_panel(win, y0, x0, h_perf, col_der,
                           "perfiles automáticos", C["borde"])
@@ -1953,6 +2023,99 @@ def tui(cfg):
     return curses.wrapper(principal)
 
 
+# ------------------------------------------------- frecuencias del entorno
+
+SERVICIOS_RF = [
+    (24, 30, "HF / CB"), (50, 54, "6 m radioaficionado"),
+    (54, 88, "TV VHF"), (88, 108, "FM comercial"),
+    (108, 118, "VOR aeronáutico"), (118, 137, "Aviación VHF"),
+    (137, 138, "Satélites NOAA"), (144, 148, "2 m radioaficionado"),
+    (156, 158, "Marina VHF"), (162, 163, "NOAA meteorológico"),
+    (174, 216, "TV VHF alta"), (430, 440, "70 cm / ISM 433"),
+    (462, 468, "FRS/GMRS"), (470, 608, "TV UHF"),
+    (608, 614, "Radioastronomía"), (614, 698, "TV UHF / LTE 600"),
+    (698, 806, "LTE 700"), (806, 824, "Trunking 800"),
+    (824, 849, "GSM850 subida"), (869, 894, "GSM850 bajada"),
+    (902, 928, "ISM 915 (ELRS/Crossfire MX)"),
+    (925, 960, "GSM900 bajada"), (1087, 1093, "ADS-B 1090"),
+    (1164, 1300, "GPS/GNSS L5-L2"), (1525, 1610, "GPS L1 / satelital"),
+]
+
+
+def servicio_rf(freq_mhz):
+    for lo, hi, nombre in SERVICIOS_RF:
+        if lo <= freq_mhz < hi:
+            return nombre
+    return "sin atribuir"
+
+
+def frecuencias_entorno(cfg, limite=30):
+    """Listado de frecuencias recibidas en el entorno (registro RF).
+
+    Lee registro-entorno-rf.csv (junto al panel o en capturas/), agrupa
+    por frecuencia y devuelve las más fuertes con servicio y última vez.
+    """
+    import csv as _csv
+    rutas = [os.path.join(BASE, "registro-entorno-rf.csv"),
+             os.path.join(cfg["carpeta_capturas"], "registro-entorno-rf.csv")]
+    filas = []
+    for ruta in rutas:
+        if os.path.exists(ruta):
+            try:
+                with open(ruta, newline="", encoding="utf-8") as f:
+                    filas = list(_csv.DictReader(f))
+            except OSError:
+                filas = []
+            if filas:
+                break
+    if not filas:
+        return []
+    picos = []
+    for fila in filas:
+        try:
+            picos.append(float(fila["pico_db"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if not picos:
+        return []
+    picos.sort()
+    umbral = picos[len(picos) // 2] + 10  # mediana + 10 dB
+    agrupadas = {}
+    for fila in filas:
+        try:
+            pico = float(fila["pico_db"])
+            freq = float(fila.get("pico_freq_mhz") or fila["freq_mhz"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pico < umbral:
+            continue
+        clave = round(freq, 2)
+        entrada = agrupadas.setdefault(clave, {
+            "freq_mhz": clave, "pico_db": pico, "veces": 0,
+            "ultima_vez": "", "servicio": servicio_rf(clave)})
+        entrada["pico_db"] = max(entrada["pico_db"], pico)
+        entrada["veces"] += 1
+        entrada["ultima_vez"] = max(entrada["ultima_vez"],
+                                    fila.get("fecha_hora", ""))
+    return sorted(agrupadas.values(),
+                  key=lambda e: e["pico_db"], reverse=True)[:limite]
+
+
+def mostrar_frecuencias(cfg, limite=30):
+    frecuencias = frecuencias_entorno(cfg, limite)
+    if not frecuencias:
+        return ("Sin registro RF todavía: corre el registro del entorno "
+                "(opción 16 o perfil entorno_rf) y vuelve aquí.")
+    lineas = [f"{'MHz':>10}  {'pico dB':>8}  {'veces':>5}  "
+              f"{'última vez':<16}  servicio"]
+    for e in frecuencias:
+        lineas.append(f"{e['freq_mhz']:>10.2f}  {e['pico_db']:>8.1f}  "
+                      f"{e['veces']:>5}  {e['ultima_vez'][:16]:<16}  "
+                      f"{e['servicio']}")
+    return caja(f"FRECUENCIAS RECIBIDAS EN EL ENTORNO ({len(frecuencias)})",
+                lineas)
+
+
 # ---------------------------------------------------------------- menú ASCII
 
 def menu(cfg):
@@ -1976,6 +2139,7 @@ def menu(cfg):
             " 18. Vigilancia ELRS 915   19. ADS-B 1090 (aviones)",
             " 20. Escucha FM con audio  21. Decodificador 433",
             " 22. Calibrar PPM          23. Grabación IQ",
+            " 34. Frecuencias del entorno (listado RF)",
             "",
             "PERFILES AUTOMÁTICOS (parámetros preestablecidos)",
             " 24. reconocimiento        25. auditoria_propia",
@@ -2088,6 +2252,8 @@ def menu(cfg):
                 print(programador(cfg))
             elif op == "32":
                 print(sincronizar_kit(cfg))
+            elif op == "34":
+                print(mostrar_frecuencias(cfg, limite=40))
             elif op == "33":
                 guardar_config(cfg)
                 editor = os.environ.get("EDITOR", "nano")
@@ -2270,6 +2436,27 @@ def probar():
     codigo_to, _ = correr(["true"], timeout=5)
     _DEADLINE_PASO[0] = None
     check("dashboard: deadline corta el comando", codigo_to == -2)
+    check("rf: servicio por frecuencia",
+          servicio_rf(98.5) == "FM comercial"
+          and servicio_rf(915) == "ISM 915 (ELRS/Crossfire MX)"
+          and servicio_rf(1090) == "ADS-B 1090")
+    check("rf: listado degrada sin registro",
+          isinstance(frecuencias_entorno(cfg), list))
+    # liberar_dongle: el rtl_tcp propio se detiene; el ajeno solo avisa
+    cfg_libre = dict(cfg, rtl_tcp_puerto=0)
+    _RTL_TCP_PROCESO[0] = subprocess.Popen(["sleep", "30"])
+    check("dongle: rtl_tcp propio se detiene al liberar",
+          liberar_dongle(cfg_libre) is None
+          and _RTL_TCP_PROCESO[0] is None)
+    import socket as _sock
+    servidor = _sock.socket()
+    servidor.bind(("127.0.0.1", 0))
+    servidor.listen(1)
+    cfg_ajeno = dict(cfg, rtl_tcp_puerto=servidor.getsockname()[1])
+    aviso = liberar_dongle(cfg_ajeno)
+    servidor.close()
+    check("dongle: rtl_tcp manual avisa sin matarlo",
+          aviso is not None and "manual" in aviso)
     print(f"\nResultado: {'TODO VERDE' if not fallos else 'FALLOS: ' + str(fallos)}")
     return 0 if not fallos else 1
 
@@ -2285,6 +2472,9 @@ def main(argv):
             return mostrar_drivers(cfg)
         if cmd == "instalar":
             return instalar(cfg, confirmar="--si" not in argv)
+        if cmd == "frecuencias":
+            print(mostrar_frecuencias(cfg, limite=40))
+            return 0
         if cmd == "perfiles":
             for nombre, p in cfg["perfiles"].items():
                 print(f"{nombre:18} {p.get('descripcion', '')} "
