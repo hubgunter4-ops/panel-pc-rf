@@ -162,7 +162,9 @@ Las visuales del submenú 37 (o `visual <nombre> [MHz]`):
 - `smeter`: medidor de señal en vivo para orientar la antena.
 - `adsb`: mapa ASCII de aviones (lee el `aircraft.json` de dump1090).
 
-En el dashboard live, `b` cambia de banda (FM/433/868/915/GSM) y `q` sale.
+En el dashboard live y en el live 3D, `b` cambia de banda (FM/433/868/915/GSM) y `q` sale.
+El live 3D registra cada capa en `capturas/live3d-registro.csv`
+(fecha, banda, pico y media) y adapta las capas visibles al alto de la terminal.
 El mapa genera además `capturas/mapa-senales.html` y el gemelo guarda
 `capturas/gemelo-entorno.json` con la línea base y las anomalías.
 
