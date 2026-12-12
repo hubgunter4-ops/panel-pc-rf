@@ -3066,6 +3066,31 @@ def registrar_capa_live3d(cfg, banda, puntos):
         if nuevo:
             w.writeheader()
         w.writerow(resumen)
+    # Registro por señal recibida: cada pico sobre el ruido, una fila.
+    dbs = sorted(db for _, db in puntos)
+    umbral = dbs[len(dbs) // 2] + 10
+    senales = []
+    for i, (freq, db) in enumerate(puntos):
+        if db < umbral:
+            continue
+        if i and puntos[i - 1][1] > db:
+            continue
+        if i + 1 < len(puntos) and puntos[i + 1][1] > db:
+            continue
+        senales.append({"fecha_hora": resumen["fecha_hora"],
+                        "banda": banda,
+                        "freq_mhz": round(freq / 1e6, 4),
+                        "potencia_db": round(db, 2),
+                        "servicio": servicio_rf(freq / 1e6)})
+    if senales:
+        ruta_senales = os.path.join(cfg["carpeta_capturas"],
+                                    "senales-registro.csv")
+        nuevo_s = not os.path.exists(ruta_senales)
+        with open(ruta_senales, "a", newline="", encoding="utf-8") as f:
+            w = _csv.DictWriter(f, fieldnames=list(senales[0]))
+            if nuevo_s:
+                w.writeheader()
+            w.writerows(senales)
     return destino
 
 
@@ -3278,7 +3303,17 @@ def _crear_servidor_web_3d(cfg, puerto=8770):
                     break
             except (OSError, ValueError):
                 continue
+        senales = []
+        ruta_s = os.path.join(cfg["carpeta_capturas"],
+                              "senales-registro.csv")
+        if os.path.exists(ruta_s):
+            try:
+                with open(ruta_s, newline="", encoding="utf-8") as f:
+                    senales = list(_csv.DictReader(f))[-100:]
+            except OSError:
+                senales = []
         return {
+            "senales": senales,
             "aviones": aviones,
             "capas": capas,
             "frecuencias": frecuencias_entorno(cfg, limite=20),
@@ -3333,6 +3368,8 @@ footer{color:#7f96ad;font-size:11px;border-top:1px solid #1d2b3a;padding-top:8px
 <div class="panel"><h2>8 · MAPA ADS-B · AVIONES</h2>
 <canvas id="adsb" width="640" height="300"></canvas>
 <ul id="aviones"></ul></div></div>
+<div class="panel"><h2>9 · REGISTRO POR SEÑAL RECIBIDA</h2>
+<table id="senales"><tr><th>hora</th><th>banda</th><th>MHz</th><th>dB</th><th>servicio</th></tr></table></div>
 <footer>127.0.0.1 · refresco 2 s · alimenta el registro con el live 3D (menú 43 / tecla g)</footer>
 <script>
 const COLORES_SERVICIO={'FM comercial':'#ffb454','Aviación VHF':'#39e6c3',
@@ -3360,8 +3397,8 @@ function dibujarConstelacion(d){
   ordenadas.forEach((f,i)=>{
     const a=(Math.log10(Math.max(24,f.freq_mhz))-Math.log10(24))/
       (Math.log10(1766)-Math.log10(24))*Math.PI*2;
-    const rad=50+Math.min(1,f.pico_db/70)*230;
-    puntos3d.push({x:Math.cos(a)*rad,y:90-i*7,z:Math.sin(a)*rad,
+    const rad=70+Math.min(1,f.pico_db/70)*300;
+    const aa=a+i*2.39996*0.35;puntos3d.push({x:Math.cos(aa)*rad,y:110-i*11,z:Math.sin(aa)*rad,
       etiqueta:i<10?f.freq_mhz.toFixed(1):'',servicio:f.servicio,freq:f.freq_mhz,
       color:colorServicio(f.servicio),r:2.5+Math.min(6,(f.veces||1))});});
   // Repulsión: separar puntos pegados
@@ -3370,7 +3407,7 @@ function dibujarConstelacion(d){
       const a=puntos3d[i],b=puntos3d[j];
       let dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
       const dist=Math.sqrt(dx*dx+dy*dy+dz*dz)||1;
-      if(dist<42){const empuje=(42-dist)/dist*0.5;
+      if(dist<70){const empuje=(70-dist)/dist*0.5;
         a.x-=dx*empuje;a.y-=dy*empuje;a.z-=dz*empuje;
         b.x+=dx*empuje;b.y+=dy*empuje;b.z+=dz*empuje;}}
   const proj=puntos3d.map(p=>proyectar(p,W,H));
@@ -3399,7 +3436,7 @@ function dibujarConstelacion(d){
   ctx.fillStyle='#d7e3f4';ctx.fillText('otros / sin atribuir',56,ly);
   // Estela de capas live en profundidad
   const capas=d.capas.slice(-40).map((c,i)=>proyectar(
-    {x:-420+i*21,y:150-(parseFloat(c.pico_db)||0)*2.4,z:-160+i*8},W,H));
+    {x:-300+i*15,y:170-(parseFloat(c.pico_db)||0)*2.0,z:-120+i*6},W,H));
   ctx.strokeStyle='rgba(57,230,195,0.7)';ctx.beginPath();
   capas.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
   ctx.stroke();
@@ -3483,6 +3520,9 @@ async function refrescar(){
     m.fillText('sin aviones: arranca dump1090 (menú 19)',150,150);}
   document.getElementById('aviones').innerHTML=
    conPos.slice(0,8).map(a=>`<li>✈ <span class="id">${a.hex||'?'}</span> ${(a.flight||'').trim()} · ${a.alt_baro||'?'} ft · ${a.gs||'?'} kt</li>`).join('');
+  document.getElementById('senales').innerHTML=
+   '<tr><th>hora</th><th>banda</th><th>MHz</th><th>dB</th><th>servicio</th></tr>'+
+   (d.senales||[]).slice(-20).reverse().map(s=>`<tr><td>${(s.fecha_hora||'').slice(11,19)}</td><td>${s.banda}</td><td class="id">${s.freq_mhz}</td><td>${s.potencia_db}</td><td>${s.servicio}</td></tr>`).join('');
   document.getElementById('corr').innerHTML=
    '<tr><th>frecuencia A</th><th>frecuencia B</th><th>fuerza</th><th>juntos</th></tr>'+
    (d.correlaciones||[]).slice(0,12).map(c=>`<tr><td class="id">${c.a.toFixed(2)}</td><td class="id">${c.b.toFixed(2)}</td><td>${c.fuerza.toFixed(2)}</td><td>${c.juntos}</td></tr>`).join('');
