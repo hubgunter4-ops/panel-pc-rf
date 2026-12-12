@@ -26,6 +26,8 @@ Uso:
 
 Teclas en la TUI: q salir · 1-4 perfiles · i instalar · d drivers
                   m monitor on/off · e espectro SDR · r refrescar
+                  g live 3D de registros con identificadores · l live
+                  v visuales · f frecuencias · k calibración · s sintonizar
 
 Todo se usa solo en redes y dispositivos propios o con permiso explícito.
 """
@@ -1893,7 +1895,8 @@ def tui(cfg):
         wifi = detectar_wifi(cfg)
         sdr = detectar_sdr(cfg)
         mensaje = ("Listo. q salir · 1-4 perfiles · i instalar · d drivers "
-                   "· m monitor · w escáner · c cascada")
+                   "· m monitor · w escáner · c cascada · g live 3D "
+                   "registros · l live · v visuales")
         tick = 0
 
         while True:
@@ -3121,11 +3124,18 @@ def dashboard_live_3d(cfg):
                                     win.addch(yy, xx, simbolo)
                     pico = max((p for fila in filas for p in fila),
                                key=lambda p: p[1])
+                    # Identificadores: picos de la última capa etiquetados
+                    ultima = sorted(filas[-1], key=lambda p: -p[1])[:4]
+                    ids = " · ".join(
+                        f"[{p[0]/1e6:.2f}MHz {servicio_rf(p[0]/1e6)} "
+                        f"{p[1]:.0f}dB]" for p in ultima)
                     win.addstr(base_y + 2, 1,
                                f"Pico {pico[1]:.1f} dB en "
                                f"{pico[0]/1e6:.2f} MHz "
                                f"({servicio_rf(pico[0]/1e6)}) · "
-                               f"{len(filas)} capas de tiempo")
+                               f"{len(filas)} capas de tiempo"[:ancho - 2])
+                    win.addstr(base_y + 3, 1,
+                               f"IDs en vivo: {ids}"[:ancho - 2])
                 frecuencias = frecuencias_entorno(cfg, limite=3)
                 dispositivos = leer_dispositivos_rtl(cfg)
                 y = alto - 6
@@ -3137,7 +3147,13 @@ def dashboard_live_3d(cfg):
                                [:ancho - 2])
                 win.addstr(y + 4, 1,
                            f"  dispositivos RTL: {len(dispositivos)} · "
-                           "gemelo: menú 42 · mapa: menú 41")
+                           "gemelo: menú 42 · mapa: menú 41"[:ancho - 2])
+                ids_disp = " · ".join(
+                    f"{d['modelo']}#{d['id']}"
+                    for d in list(dispositivos.values())[:4])
+                if ids_disp:
+                    win.addstr(y + 5, 1,
+                               f"  IDs registrados: {ids_disp}"[:ancho - 2])
             except curses.error:
                 pass
             win.refresh()
