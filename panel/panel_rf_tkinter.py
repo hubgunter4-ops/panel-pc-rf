@@ -415,6 +415,47 @@ def parse_rtl_power_csv(text):
     return sorted(best.items())
 
 
+def spectrum_geometry(points, width, height, floor=None):
+    """Coordenadas (x, y) del espectro para dibujarlo: devuelve
+    (coords, lo_freq, hi_freq, lo_db, hi_db). Márgenes: 56 izq, 16 der,
+    18 arriba, 34 abajo (ejes)."""
+    if not points:
+        return [], 0.0, 1.0, -100.0, 0.0
+    lo_f, hi_f = points[0][0], points[-1][0]
+    if hi_f == lo_f:
+        hi_f = lo_f + 0.001
+    levels = [v for _f, v in points]
+    lo_db = min(min(levels), floor if floor is not None else min(levels)) - 5
+    hi_db = max(levels) + 5
+    if hi_db == lo_db:
+        hi_db = lo_db + 10
+    x0, x1, y0, y1 = 56, max(57, width - 16), 18, max(19, height - 34)
+    coords = [(x0 + (f - lo_f) / (hi_f - lo_f) * (x1 - x0),
+               y1 - (v - lo_db) / (hi_db - lo_db) * (y1 - y0))
+              for f, v in points]
+    return coords, lo_f, hi_f, lo_db, hi_db
+
+
+def freq_at_x(x, width, lo_f, hi_f):
+    """Frecuencia bajo un clic en el espectro (inversa de spectrum_geometry)."""
+    x0, x1 = 56, max(57, width - 16)
+    frac = min(1.0, max(0.0, (x - x0) / (x1 - x0)))
+    return lo_f + frac * (hi_f - lo_f)
+
+
+def build_listen_argv(freq, mode, gain, ppm, offset):
+    """Comando de escucha en vivo para una frecuencia del escaneo.
+    ISM AM (300-1000 MHz) va por rtl_433 (decodifica sensores); el resto,
+    rtl_fm con la demodulación de la banda."""
+    if 300 <= freq <= 1000 and mode == "AM":
+        return ["rtl_433", "-f", f"{freq:.3f}M", "-g", f"{nearest_gain(gain):.1f}",
+                "-p", f"{ppm:.0f}", "-s", "250k", "-M", "level"]
+    _m, rtl_mode, sample, _n = MODES[mode]
+    tuned = freq + (offset if freq < 30 else 0)
+    return ["rtl_fm", "-f", f"{tuned:.6f}M", "-M", rtl_mode, "-s", str(sample),
+            "-g", f"{nearest_gain(gain):.1f}", "-p", f"{ppm:.0f}"]
+
+
 def find_peaks(points, threshold_db=10.0, min_separation_mhz=0.05, top=20):
     """Picos sobre el piso de ruido (mediana + umbral), rankeados por nivel.
     Devuelve (piso, [picos], canal_más_tranquilo)."""
@@ -763,7 +804,7 @@ class RecipeRunner:
         floor, peaks, quiet = find_peaks(
             points, threshold_db=float(step.get("umbral_db", 10)),
             min_separation_mhz=max(bin_khz * 3, 25) / 1000.0)
-        self.ctx.update({"piso_ruido": floor, "picos": peaks,
+        self.ctx.update({"piso_ruido": floor, "picos": peaks, "puntos": points,
                          "canal_tranquilo": quiet, "mode": mode})
         self.log(f"escaneo {self.ctx['banda']}: {len(points)} bins · piso {floor:.1f} dB · "
                  f"{len(peaks)} pico(s) · tranquilo {quiet['freq']:.4f} MHz")
@@ -995,6 +1036,13 @@ def self_test():
             result = runner.run({"nombre": name, **recipe})
             assert result["ok"], (name, result, runner.log_lines)
         assert os.path.exists(os.path.join(tmp, "automatizacion.jsonl"))
+    coords, lo_f, hi_f, lo_db, hi_db = spectrum_geometry(
+        [(433.05, -70.0), (433.92, -42.0), (434.79, -70.0)], 1200, 230, -70.0)
+    assert len(coords) == 3 and coords[1][1] < coords[0][1]  # pico más arriba
+    assert abs(freq_at_x(coords[1][0], 1200, lo_f, hi_f) - 433.92) < 0.01
+    assert build_listen_argv(433.92, "AM", 32.8, -9, 0)[0] == "rtl_433"
+    assert build_listen_argv(98.5, "WFM", 25.4, -9, 0)[:4] == \
+        ["rtl_fm", "-f", "98.500000M", "-M"]
     service, timer = systemd_units("vigilancia-433")
     assert "--auto vigilancia-433" in service and "OnCalendar" in timer
     print("self-test OK: ganancia discreta, antena 433.92, comandos FT8+upconverter, "
@@ -1045,6 +1093,13 @@ class PanelRF(tk.Tk if tk else object):
         self.scan_band_var = tk.StringVar(value=list(SCAN_BANDS)[0])
         self.scan_threshold_var = tk.StringVar(value="10")
         self.scan_status_var = tk.StringVar(value="Sin escaneo todavía.")
+        self.listen_seconds_var = tk.StringVar(value="30")
+        self._scan_points = []
+        self._scan_floor = None
+        self._scan_quiet = None
+        self._scan_selected = None
+        self._listen_proc = None
+        self._listen_sink = None
         self.recipe_var = tk.StringVar(value=list(RECIPES)[0])
         self.dry_run_var = tk.BooleanVar(value=True)
         self.auto_status_var = tk.StringVar(value="Sin receta en curso.")
@@ -1449,9 +1504,11 @@ class PanelRF(tk.Tk if tk else object):
                     font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
         self._label(frame,
                     "Barre la banda con rtl_power (dongle libre, sin rtl_tcp/GQRX abiertos), "
-                    "detecta picos sobre el piso de ruido y los rankea. Doble clic en un pico "
-                    "lo deja sintonizado en el Panel RF; «Lanzar escucha» abre la terminal con "
-                    "rtl_fm. También puedes cargar un CSV de rtl_power ya guardado.",
+                    "detecta picos sobre el piso de ruido y los rankea. El espectro se dibuja "
+                    "abajo: clic en "
+                    "un pico (o en cualquier punto) lo selecciona y «▶ Escuchar seleccionada» "
+                    "lo escucha en vivo aquí mismo; doble clic en el espectro escucha directo. "
+                    "También puedes cargar un CSV de rtl_power ya guardado.",
                     fg=MUTED, font=("DejaVu Sans", 10), justify="left",
                     wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
 
@@ -1481,7 +1538,14 @@ class PanelRF(tk.Tk if tk else object):
                                           justify="left")
         self.scan_cmd_label.pack(anchor="w", padx=14, pady=(0, 6))
 
-        self.peak_list = tk.Listbox(frame, height=14, bg="#050c0f", fg="#9fe8d8",
+        self.spectrum = tk.Canvas(frame, height=230, bg="#050c0f",
+                                  highlightthickness=1, highlightbackground="#1d3a44")
+        self.spectrum.pack(fill="x", padx=10, pady=(0, 6))
+        self.spectrum.bind("<Button-1>", self._spectrum_click)
+        self.spectrum.bind("<Double-Button-1>",
+                           lambda e: (self._spectrum_click(e), self._listen_selected()))
+        self.spectrum.bind("<Configure>", lambda _e: self._draw_spectrum())
+        self.peak_list = tk.Listbox(frame, height=7, bg="#050c0f", fg="#9fe8d8",
                                     selectbackground="#14333b", selectforeground=TEAL,
                                     relief="flat", font=("DejaVu Sans Mono", 11),
                                     activestyle="none")
@@ -1490,12 +1554,19 @@ class PanelRF(tk.Tk if tk else object):
 
         row = tk.Frame(frame, bg=PANEL)
         row.pack(fill="x", padx=14, pady=(0, 12))
-        for text, cmd in (("Usar frecuencia seleccionada", self._use_peak),
+        for text, cmd in (("▶ Escuchar seleccionada", self._listen_selected),
+                          ("■ Parar escucha", self._stop_listen),
+                          ("Usar frecuencia seleccionada", self._use_peak),
                           ("Copiar comando de escucha", lambda: self._copy_scan("escucha")),
-                          ("▶ Lanzar escucha en terminal", self._launch_listen)):
+                          ("▶ Escucha en terminal", self._launch_listen)):
             tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550", command=cmd).pack(side="left", padx=(0, 6))
+        self._label(row, "Segundos (0=continuo):").pack(side="left", padx=(8, 0))
+        tk.Entry(row, textvariable=self.listen_seconds_var, width=5, bg=PANEL2, fg=TEAL,
+                 insertbackground=TEAL, relief="flat",
+                 font=("DejaVu Sans Mono", 11)).pack(side="left", padx=6)
         self._peaks = []
+        self._draw_spectrum()
 
     def _update_scan(self):
         if not hasattr(self, "scan_cmd_label"):
@@ -1532,6 +1603,11 @@ class PanelRF(tk.Tk if tk else object):
             points, threshold_db=threshold,
             min_separation_mhz=max(band[3] * 3, 25) / 1000.0)
         self._peaks = peaks
+        self._scan_points = points
+        self._scan_floor = floor
+        self._scan_quiet = quiet
+        self._scan_selected = peaks[0] if peaks else None
+        self._draw_spectrum()
         self.peak_list.delete(0, "end")
         for i, peak in enumerate(peaks, 1):
             self.peak_list.insert(
@@ -1543,7 +1619,7 @@ class PanelRF(tk.Tk if tk else object):
             f"{origin}: {len(points)} bins · piso de ruido {floor:.1f} dB · "
             f"{len(peaks)} pico(s) sobre +{threshold:g} dB · canal más tranquilo "
             f"{quiet['freq']:.4f} MHz ({quiet['level']:.1f} dB). "
-            "Doble clic en un pico para sintonizarlo.")
+            "Clic en el espectro para seleccionar; ▶ Escuchar seleccionada para oírla.")
 
     def _load_scan_csv(self):
         path = filedialog.askopenfilename(
@@ -1591,6 +1667,8 @@ class PanelRF(tk.Tk if tk else object):
         threading.Thread(target=work, daemon=True).start()
 
     def _selected_peak(self):
+        if self._scan_selected:
+            return self._scan_selected
         sel = self.peak_list.curselection()
         if sel and sel[0] < len(self._peaks):
             return self._peaks[sel[0]]
@@ -1639,6 +1717,186 @@ class PanelRF(tk.Tk if tk else object):
         self.clipboard_append(cmd)
         self.status_var.set("Sin terminal gráfica detectada: comando copiado, pégalo en tu terminal.")
 
+    # -- visualización del escaneo y escucha en vivo ---------------------------
+    def _draw_spectrum(self):
+        if not hasattr(self, "spectrum"):
+            return
+        canvas = self.spectrum
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 400)
+        height = max(canvas.winfo_height(), 120)
+        if not self._scan_points:
+            canvas.create_text(width / 2, height / 2, fill=MUTED,
+                               font=("DejaVu Sans", 11),
+                               text="Sin escaneo todavía: ▶ Escanear ahora o Cargar CSV…")
+            return
+        coords, lo_f, hi_f, lo_db, hi_db = spectrum_geometry(
+            self._scan_points, width, height, self._scan_floor)
+        x0, x1, y0, y1 = 56, width - 16, 18, height - 34
+
+        def y_of(db):
+            return y1 - (db - lo_db) / (hi_db - lo_db) * (y1 - y0)
+
+        def x_of(freq):
+            return x0 + (freq - lo_f) / (hi_f - lo_f) * (x1 - x0)
+
+        for i in range(5):  # rejilla horizontal + etiquetas dB
+            db = lo_db + (hi_db - lo_db) * i / 4
+            y = y_of(db)
+            canvas.create_line(x0, y, x1, y, fill="#12303a")
+            canvas.create_text(x0 - 6, y, anchor="e", fill=MUTED,
+                               font=("DejaVu Sans Mono", 9), text=f"{db:.0f}")
+        for i in range(6):  # etiquetas de frecuencia
+            freq = lo_f + (hi_f - lo_f) * i / 5
+            canvas.create_text(x_of(freq), y1 + 14, fill=MUTED,
+                               font=("DejaVu Sans Mono", 9),
+                               text=f"{freq:.3f}" if hi_f - lo_f < 5 else f"{freq:.1f}")
+        canvas.create_text(x1 - 2, y1 + 26, anchor="e", fill=MUTED,
+                           font=("DejaVu Sans", 9), text="MHz")
+        if self._scan_floor is not None:  # piso de ruido
+            y = y_of(self._scan_floor)
+            canvas.create_line(x0, y, x1, y, fill=AMBER, dash=(4, 3))
+            canvas.create_text(x1 - 4, y - 8, anchor="e", fill=AMBER,
+                               font=("DejaVu Sans", 9),
+                               text=f"piso {self._scan_floor:.1f} dB")
+        step = max(1, len(coords) // max(1, (x1 - x0)))
+        flat = [c for xy in coords[::step] for c in xy]
+        if len(flat) >= 4:
+            canvas.create_line(*flat, fill=TEAL, width=1)
+        if self._scan_quiet:  # canal más tranquilo
+            x = x_of(self._scan_quiet["freq"])
+            canvas.create_line(x, y0, x, y1, fill="#2e7d6b", dash=(2, 4))
+            canvas.create_text(x + 3, y0 + 6, anchor="w", fill="#2e7d6b",
+                               font=("DejaVu Sans", 9), text="tranquilo")
+        for peak in self._peaks[:8]:  # picos rankeados
+            x, y = x_of(peak["freq"]), y_of(peak["level"])
+            canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=AMBER, outline="")
+            canvas.create_text(x, y - 12, fill=AMBER, font=("DejaVu Sans Mono", 9),
+                               text=f"{peak['freq']:.4f}")
+        if self._scan_selected:  # selección actual
+            sel = self._scan_selected
+            x = x_of(sel["freq"])
+            canvas.create_line(x, y0, x, y1, fill=MAGENTA, width=2)
+            canvas.create_text(x, y0 - 8, fill=MAGENTA,
+                               font=("DejaVu Sans Mono", 10, "bold"),
+                               text=f"{sel['freq']:.4f} MHz · {sel['level']:.1f} dB")
+
+    def _spectrum_click(self, event):
+        if not self._scan_points:
+            return
+        width = max(self.spectrum.winfo_width(), 400)
+        lo_f, hi_f = self._scan_points[0][0], self._scan_points[-1][0]
+        freq = freq_at_x(event.x, width, lo_f, hi_f)
+        tolerance = (hi_f - lo_f) * 0.015
+        peak = min(self._peaks, key=lambda p: abs(p["freq"] - freq), default=None)
+        if peak and abs(peak["freq"] - freq) <= tolerance:
+            self._scan_selected = peak
+        else:
+            nearest = min(self._scan_points, key=lambda pt: abs(pt[0] - freq))
+            floor = self._scan_floor if self._scan_floor is not None else nearest[1]
+            self._scan_selected = {"freq": nearest[0], "level": nearest[1],
+                                   "snr": nearest[1] - floor}
+        sel = self._scan_selected
+        mode = SCAN_BANDS[self.scan_band_var.get()][2]
+        self.scan_status_var.set(
+            f"Seleccionada {sel['freq']:.4f} MHz · {sel['level']:.1f} dB · "
+            f"SNR {sel['snr']:.1f} dB · escucha en {mode}. "
+            "▶ Escuchar seleccionada para oírla en vivo.")
+        self._draw_spectrum()
+
+    def _listen_selected(self):
+        peak = self._selected_peak()
+        if not peak:
+            self.scan_status_var.set("Primero escanea (o carga un CSV) y selecciona "
+                                     "una frecuencia en el espectro.")
+            return
+        if self._listen_proc is not None:
+            self._stop_listen()
+        _freq, _mode, gain, _env, ppm, offset = self._values()
+        mode = SCAN_BANDS[self.scan_band_var.get()][2]
+        argv = build_listen_argv(peak["freq"], mode, gain, ppm, offset)
+        if not shutil.which(argv[0]):
+            self.scan_status_var.set(
+                f"{argv[0]} no está en esta máquina: copia el comando de escucha y "
+                "córrelo en la HP 205.")
+            return
+        try:
+            seconds = int(float(self.listen_seconds_var.get()))
+        except ValueError:
+            seconds = 30
+        self._listen_proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, start_new_session=True)
+        if argv[0] == "rtl_433":
+            self.scan_status_var.set(
+                f"Escuchando sensores en {peak['freq']:.4f} MHz con rtl_433… "
+                "los mensajes salen aquí. ■ Parar escucha para detener.")
+
+            def read_events(proc=self._listen_proc):
+                for line in proc.stdout:
+                    text = line.strip()
+                    if text:
+                        self._pending_ui.append(
+                            lambda t=text: self.scan_status_var.set("rtl_433: " + t[:180]))
+
+            threading.Thread(target=read_events, daemon=True).start()
+        elif shutil.which("play"):
+            self._listen_sink = subprocess.Popen(
+                ["play", "-r", "48000", "-t", "raw", "-e", "s", "-b", "16",
+                 "-c", "1", "-q", "-"], stdin=self._listen_proc.stdout,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.scan_status_var.set(
+                f"▶ Escuchando {peak['freq']:.4f} MHz en {mode}… "
+                "■ Parar escucha para detener.")
+        else:
+            self._stop_listen()
+            self.scan_status_var.set(
+                "Falta `play` (sox) para oír el audio aquí: usa «▶ Escucha en "
+                "terminal» o instala sox en la HP 205.")
+            return
+        if seconds > 0:
+            self.after(seconds * 1000, self._listen_timeout)
+
+    def _listen_timeout(self):
+        if self._listen_proc is not None:
+            self._stop_listen()
+            self.scan_status_var.set("Escucha terminada (tiempo cumplido). "
+                                     "Selecciona otra frecuencia o escucha de nuevo.")
+
+    def _stop_listen(self):
+        if self._listen_proc is not None:
+            try:
+                os.killpg(self._listen_proc.pid, 15)
+            except (ProcessLookupError, PermissionError):
+                self._listen_proc.terminate()
+            self._listen_proc = None
+        if self._listen_sink is not None:
+            self._listen_sink.terminate()
+            self._listen_sink = None
+
+    def _load_scan_result(self, ctx):
+        """Trae el escaneo de una receta a la visualización de esta pestaña."""
+        if not ctx.get("puntos"):
+            return False
+        self._scan_points = ctx["puntos"]
+        self._scan_floor = ctx.get("piso_ruido")
+        self._scan_quiet = ctx.get("canal_tranquilo")
+        self._peaks = ctx.get("picos", [])
+        self._scan_selected = next(
+            (p for p in self._peaks if abs(p["freq"] - ctx["freq"]) < 0.01),
+            self._peaks[0] if self._peaks else None)
+        self.peak_list.delete(0, "end")
+        for i, peak in enumerate(self._peaks, 1):
+            self.peak_list.insert(
+                "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
+                       f"SNR {peak['snr']:5.1f} dB   escucha en {ctx['mode']}")
+        self.scan_status_var.set(
+            f"Escaneo de la receta {ctx.get('receta')}: piso "
+            f"{self._scan_floor:.1f} dB · {len(self._peaks)} pico(s). "
+            "Clic en el espectro y ▶ Escuchar seleccionada.")
+        self._draw_spectrum()
+        return True
+
     def _build_auto(self, parent):
         """Pestaña Automatización (Fase 1): recetas con log, paro y dry-run."""
         frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -1669,6 +1927,8 @@ class PanelRF(tk.Tk if tk else object):
                   activebackground="#501a35", command=self._stop_recipe).pack(side="left", padx=3)
         tk.Button(row, text="Copiar comando CLI", bg="#14333b", fg=TEAL, relief="flat",
                   activebackground="#1a4550", command=self._copy_auto_cli).pack(side="left", padx=3)
+        tk.Button(row, text="📈 Ver escaneo / escuchar", bg="#14333b", fg=TEAL, relief="flat",
+                  activebackground="#1a4550", command=self._view_recipe_scan).pack(side="left", padx=3)
         self.auto_desc = self._label(frame, "", fg=AMBER, font=("DejaVu Sans", 10),
                                      wraplength=1180, justify="left")
         self.auto_desc.pack(anchor="w", padx=14, pady=(4, 2))
@@ -1726,9 +1986,18 @@ class PanelRF(tk.Tk if tk else object):
             self.auto_log.insert("end", self._auto_queue.pop(0) + "\n")
             self.auto_log.see("end")
 
+    def _view_recipe_scan(self):
+        ctx = getattr(self, "_last_recipe_ctx", None)
+        if ctx and self._load_scan_result(ctx):
+            self.notebook.select(3)
+        else:
+            self.auto_status_var.set("Corre primero una receta con escaneo "
+                                     "(escaneo-escucha) para ver su espectro.")
+
     def _recipe_done(self, result):
         self._drain_auto_log()
         ctx = result["contexto"]
+        self._last_recipe_ctx = ctx
         if result["ok"]:
             self.auto_status_var.set(
                 f"✓ {ctx.get('receta')} terminada · {ctx['freq']} MHz · "
@@ -1868,6 +2137,7 @@ class PanelRF(tk.Tk if tk else object):
         self.status_var.set("Copiado al portapapeles. Pégalo en la terminal de la HP 205.")
 
     def _close(self):
+        self._stop_listen()
         freq, mode, gain, env, ppm, offset = self._values()
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
