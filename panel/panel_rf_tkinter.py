@@ -25,11 +25,12 @@ import time
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog, messagebox, ttk
 except ImportError:  # permite --self-test aunque falte python3-tk
     tk = None
     ttk = None
     filedialog = None
+    messagebox = None
 
 # ----------------------------------------------------------------------------
 # Datos y lógica (probable sin GUI)
@@ -456,6 +457,55 @@ def build_listen_argv(freq, mode, gain, ppm, offset):
             "-g", f"{nearest_gain(gain):.1f}", "-p", f"{ppm:.0f}"]
 
 
+SPEAKER_INSTALL = ("sudo apt update && sudo apt install -y sox alsa-utils "
+                   "pulseaudio-utils rtl-sdr rtl-433")
+
+
+def speaker_dependencies(which=None):
+    """Dependencias de bocinas/escucha: (herramienta, paquete, para qué, ok)."""
+    which = which or shutil.which
+    deps = [
+        ("play", "sox", "audio rtl_fm -> bocinas (salida principal)"),
+        ("paplay", "pulseaudio-utils", "audio crudo -> PulseAudio/PipeWire (respaldo)"),
+        ("aplay", "alsa-utils", "audio crudo -> ALSA directo (respaldo)"),
+        ("pactl", "pulseaudio-utils", "ver salidas de audio (sinks)"),
+        ("speaker-test", "alsa-utils", "tono de prueba de bocinas"),
+        ("rtl_fm", "rtl-sdr", "demodulación AM/NFM/WFM/SSB/CW"),
+        ("rtl_433", "rtl-433", "sensores 433/868/915"),
+        ("rtl_power", "rtl-sdr", "escaneo y espectro en tiempo real"),
+    ]
+    return [(tool, pkg, use, bool(which(tool))) for tool, pkg, use in deps]
+
+
+def build_speaker_sink(which=None):
+    """Primera salida de bocinas disponible para audio crudo 48 kHz s16 mono:
+    play (sox) -> paplay (Pulse/PipeWire) -> aplay (ALSA). None si no hay."""
+    which = which or shutil.which
+    if which("play"):
+        return ["play", "-r", "48000", "-t", "raw", "-e", "s", "-b", "16",
+                "-c", "1", "-q", "-"]
+    if which("paplay"):
+        return ["paplay", "--raw", "--rate=48000", "--format=s16le",
+                "--channels=1"]
+    if which("aplay"):
+        return ["aplay", "-q", "-r", "48000", "-f", "S16_LE", "-c", "1",
+                "-t", "raw", "-"]
+    return None
+
+
+def waterfall_color(level, floor):
+    """Color de cascada según SNR sobre el piso: negro -> teal -> ámbar -> magenta."""
+    snr = max(0.0, min(35.0, level - floor)) / 35.0
+    stops = [(0.0, (5, 12, 15)), (0.35, (0, 120, 110)),
+             (0.65, (245, 176, 65)), (1.0, (255, 45, 150))]
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        if snr <= b:
+            t = 0 if b == a else (snr - a) / (b - a)
+            rgb = tuple(round(ca[i] + (cb[i] - ca[i]) * t) for i in range(3))
+            return "#%02x%02x%02x" % rgb
+    return "#ff2d96"
+
+
 def find_peaks(points, threshold_db=10.0, min_separation_mhz=0.05, top=20):
     """Picos sobre el piso de ruido (mediana + umbral), rankeados por nivel.
     Devuelve (piso, [picos], canal_más_tranquilo)."""
@@ -843,17 +893,16 @@ class RecipeRunner:
                                   stderr=subprocess.DEVNULL, start_new_session=True)
         sink = None
         try:
-            if shutil.which("play"):
+            if build_speaker_sink():
                 sink = subprocess.Popen(
-                    ["play", "-r", "48000", "-t", "raw", "-e", "s", "-b", "16",
-                     "-c", "1", "-q", "-"], stdin=source.stdout,
+                    build_speaker_sink(), stdin=source.stdout,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 os.makedirs(self.salida, exist_ok=True)
                 path = os.path.join(self.salida,
                                     time.strftime("escucha_%Y%m%d_%H%M%S.raw"))
                 sink = open(path, "wb")
-                self.log(f"sin `play`: grabando audio crudo en {path}")
+                self.log(f"sin salida de bocinas: grabando audio crudo en {path}")
             deadline = time.time() + seconds
             while time.time() < deadline and not self.stop_event.is_set():
                 if sink is not None and not hasattr(sink, "write"):
@@ -1043,6 +1092,11 @@ def self_test():
     assert build_listen_argv(433.92, "AM", 32.8, -9, 0)[0] == "rtl_433"
     assert build_listen_argv(98.5, "WFM", 25.4, -9, 0)[:4] == \
         ["rtl_fm", "-f", "98.500000M", "-M"]
+    assert build_speaker_sink(lambda t: t == "paplay")[0] == "paplay"
+    assert build_speaker_sink(lambda t: t == "aplay")[0] == "aplay"
+    assert build_speaker_sink(lambda t: False) is None
+    assert waterfall_color(-70, -70) != waterfall_color(-35, -70)
+    assert all(len(d) == 4 for d in speaker_dependencies(lambda t: True))
     service, timer = systemd_units("vigilancia-433")
     assert "--auto vigilancia-433" in service and "OnCalendar" in timer
     print("self-test OK: ganancia discreta, antena 433.92, comandos FT8+upconverter, "
@@ -1100,6 +1154,9 @@ class PanelRF(tk.Tk if tk else object):
         self._scan_selected = None
         self._listen_proc = None
         self._listen_sink = None
+        self._live_stop = threading.Event()
+        self._live_thread = None
+        self._waterfall = []
         self.recipe_var = tk.StringVar(value=list(RECIPES)[0])
         self.dry_run_var = tk.BooleanVar(value=True)
         self.auto_status_var = tk.StringVar(value="Sin receta en curso.")
@@ -1149,16 +1206,16 @@ class PanelRF(tk.Tk if tk else object):
                  font=("DejaVu Sans", 9)).pack(side="bottom", anchor="w", padx=12, pady=(2, 8))
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 0))
-        tab_panel = tk.Frame(self.notebook, bg=BG)
-        tab_filter = tk.Frame(self.notebook, bg=BG)
-        tab_cal = tk.Frame(self.notebook, bg=BG)
-        tab_scan = tk.Frame(self.notebook, bg=BG)
-        tab_auto = tk.Frame(self.notebook, bg=BG)
-        self.notebook.add(tab_panel, text="  Panel RF  ")
-        self.notebook.add(tab_filter, text="  Filtro rtl_433: un sensor  ")
-        self.notebook.add(tab_cal, text="  Calibrar ganancia / ruido  ")
-        self.notebook.add(tab_scan, text="  Escaneo y escucha  ")
-        self.notebook.add(tab_auto, text="  Automatización  ")
+        outer_panel, tab_panel = self._scrollable_tab()
+        outer_filter, tab_filter = self._scrollable_tab()
+        outer_cal, tab_cal = self._scrollable_tab()
+        outer_scan, tab_scan = self._scrollable_tab()
+        outer_auto, tab_auto = self._scrollable_tab()
+        self.notebook.add(outer_panel, text="  Panel RF  ")
+        self.notebook.add(outer_filter, text="  Filtro rtl_433: un sensor  ")
+        self.notebook.add(outer_cal, text="  Calibrar ganancia / ruido  ")
+        self.notebook.add(outer_scan, text="  Escaneo y escucha  ")
+        self.notebook.add(outer_auto, text="  Automatización  ")
         self._tab_filter = tab_filter
 
         self.canvas = tk.Canvas(tab_panel, height=80, bg=PANEL, highlightthickness=1,
@@ -1291,14 +1348,69 @@ class PanelRF(tk.Tk if tk else object):
         self._label(frame, "", textvariable=self.note_var, fg=AMBER, wraplength=330,
                     justify="left", font=("DejaVu Sans", 9)).pack(anchor="w", padx=12, pady=(12, 10))
 
+    def _scrollable_tab(self):
+        """Pestaña de deslizamiento: scroll vertical + horizontal con rueda.
+        Devuelve (exterior para el notebook, interior para construir)."""
+        outer = tk.Frame(self.notebook, bg=BG)
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        hbar = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        vbar.pack(side="right", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=BG)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfig(window, width=max(e.width, 1220)))
+
+        def wheel(event, delta):
+            if isinstance(event.widget, (tk.Text, tk.Listbox)):
+                return  # esos monitores tienen su propio deslizamiento
+            canvas.yview_scroll(delta, "units")
+
+        def bind_wheel(_event):
+            canvas.bind_all("<MouseWheel>",
+                            lambda e: wheel(e, -1 if e.delta > 0 else 1))
+            canvas.bind_all("<Button-4>", lambda e: wheel(e, -3))
+            canvas.bind_all("<Button-5>", lambda e: wheel(e, 3))
+            canvas.bind_all("<Shift-MouseWheel>",
+                            lambda e: canvas.xview_scroll(
+                                -1 if e.delta > 0 else 1, "units"))
+
+        def unbind_wheel(_event):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>",
+                        "<Shift-MouseWheel>"):
+                canvas.unbind_all(seq)
+
+        canvas.bind("<Enter>", bind_wheel)
+        canvas.bind("<Leave>", unbind_wheel)
+        self._tab_canvases = getattr(self, "_tab_canvases", []) + [canvas]
+        return outer, inner
+
+    def _with_scrollbar(self, parent, create, **pack_kwargs):
+        """Monitor con su propia pestaña de deslizamiento vertical."""
+        container = tk.Frame(parent, bg=parent.cget("bg"))
+        container.pack(**pack_kwargs)
+        widget = create(container)
+        bar = ttk.Scrollbar(container, orient="vertical", command=widget.yview)
+        widget.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        widget.pack(side="left", fill="both", expand=True)
+        return widget
+
     def _build_results(self, main):
         frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
         frame.grid(row=0, column=2, sticky="nsew")
         self._label(frame, "RECOMENDACIÓN", fg=TEAL, font=("DejaVu Sans", 11, "bold")).pack(
             anchor="w", padx=12, pady=(10, 4))
-        self.result = tk.Text(frame, width=58, height=20, bg=PANEL, fg=TEXT, relief="flat",
-                              wrap="word", font=("DejaVu Sans Mono", 10), padx=12, pady=4)
-        self.result.pack(fill="both", expand=True, padx=4, pady=(0, 8))
+        self.result = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, width=58, height=20, bg=PANEL, fg=TEXT,
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 10), padx=12, pady=4),
+            fill="both", expand=True, padx=4, pady=(0, 8))
 
     def _build_commands(self, parent):
         frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -1311,10 +1423,11 @@ class PanelRF(tk.Tk if tk else object):
             tk.Button(head, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550",
                       command=lambda k=key: self._copy(k)).pack(side="right", padx=3)
-        self.commands = tk.Text(frame, height=4, width=110, bg="#050c0f", fg="#9fe8d8",
-                                relief="flat", wrap="word",
-                                font=("DejaVu Sans Mono", 9), padx=12, pady=6)
-        self.commands.pack(fill="x", padx=4, pady=(0, 8))
+        self.commands = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, height=4, width=110, bg="#050c0f", fg="#9fe8d8",
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 9), padx=12, pady=6),
+            fill="x", padx=4, pady=(0, 8))
 
     def _build_filter(self, parent):
         """Pestaña: aislar un sensor/modelo concreto en rtl_433, automático."""
@@ -1367,10 +1480,11 @@ class PanelRF(tk.Tk if tk else object):
                       activebackground="#1a4550",
                       command=lambda k=key: self._copy_filter(k)).pack(side="right", padx=3)
 
-        self.filter_text = tk.Text(frame, height=16, width=118, bg="#050c0f", fg="#9fe8d8",
-                                   relief="flat", wrap="word",
-                                   font=("DejaVu Sans Mono", 10), padx=12, pady=8)
-        self.filter_text.pack(fill="both", expand=True, padx=10, pady=(4, 12))
+        self.filter_text = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, height=16, width=118, bg="#050c0f", fg="#9fe8d8",
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 10), padx=12, pady=8),
+            fill="both", expand=True, padx=10, pady=(4, 12))
 
     def _update_filter(self):
         if not hasattr(self, "filter_text"):
@@ -1452,10 +1566,11 @@ class PanelRF(tk.Tk if tk else object):
                       activebackground="#1a4550",
                       command=lambda k=key: self._copy_cal(k)).pack(side="left", padx=(0, 6))
 
-        self.cal_text = tk.Text(frame, height=18, width=118, bg="#050c0f", fg="#9fe8d8",
-                                relief="flat", wrap="word",
-                                font=("DejaVu Sans Mono", 10), padx=12, pady=8)
-        self.cal_text.pack(fill="both", expand=True, padx=10, pady=(4, 12))
+        self.cal_text = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, height=18, width=118, bg="#050c0f", fg="#9fe8d8",
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 10), padx=12, pady=8),
+            fill="both", expand=True, padx=10, pady=(4, 12))
 
     def _update_calibration(self):
         if not hasattr(self, "cal_text"):
@@ -1525,8 +1640,10 @@ class PanelRF(tk.Tk if tk else object):
                        font=("DejaVu Sans Mono", 11))
         thr.pack(side="left", padx=6)
         for text, cmd in (("▶ Escanear ahora", self._run_scan),
+                          ("🔴 Tiempo real", self._start_live),
+                          ("■ Parar vivo", self._stop_live),
                           ("Cargar CSV…", self._load_scan_csv),
-                          ("Copiar comando escaneo", lambda: self._copy_scan("comando"))):
+                          ("Copiar escaneo", lambda: self._copy_scan("comando"))):
             tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550", command=cmd).pack(side="left", padx=3)
 
@@ -1538,22 +1655,28 @@ class PanelRF(tk.Tk if tk else object):
                                           justify="left")
         self.scan_cmd_label.pack(anchor="w", padx=14, pady=(0, 6))
 
-        self.spectrum = tk.Canvas(frame, height=230, bg="#050c0f",
+        self.spectrum = tk.Canvas(frame, height=210, bg="#050c0f",
                                   highlightthickness=1, highlightbackground="#1d3a44")
         self.spectrum.pack(fill="x", padx=10, pady=(0, 6))
         self.spectrum.bind("<Button-1>", self._spectrum_click)
         self.spectrum.bind("<Double-Button-1>",
                            lambda e: (self._spectrum_click(e), self._listen_selected()))
         self.spectrum.bind("<Configure>", lambda _e: self._draw_spectrum())
-        self.peak_list = tk.Listbox(frame, height=7, bg="#050c0f", fg="#9fe8d8",
-                                    selectbackground="#14333b", selectforeground=TEAL,
-                                    relief="flat", font=("DejaVu Sans Mono", 11),
-                                    activestyle="none")
-        self.peak_list.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.waterfall = tk.Canvas(frame, height=96, bg="#050c0f",
+                                   highlightthickness=1, highlightbackground="#1d3a44")
+        self.waterfall.pack(fill="x", padx=10, pady=(0, 6))
+        self.waterfall.bind("<Configure>", lambda _e: self._draw_waterfall())
+        self.peak_list = self._with_scrollbar(
+            frame, lambda c: tk.Listbox(c, height=5, bg="#050c0f", fg="#9fe8d8",
+                                        selectbackground="#14333b",
+                                        selectforeground=TEAL, relief="flat",
+                                        font=("DejaVu Sans Mono", 11),
+                                        activestyle="none"),
+            fill="both", expand=True, padx=10, pady=(0, 6))
         self.peak_list.bind("<Double-Button-1>", lambda _e: self._use_peak())
 
         row = tk.Frame(frame, bg=PANEL)
-        row.pack(fill="x", padx=14, pady=(0, 12))
+        row.pack(fill="x", padx=14, pady=(0, 6))
         for text, cmd in (("▶ Escuchar seleccionada", self._listen_selected),
                           ("■ Parar escucha", self._stop_listen),
                           ("Usar frecuencia seleccionada", self._use_peak),
@@ -1565,6 +1688,12 @@ class PanelRF(tk.Tk if tk else object):
         tk.Entry(row, textvariable=self.listen_seconds_var, width=5, bg=PANEL2, fg=TEAL,
                  insertbackground=TEAL, relief="flat",
                  font=("DejaVu Sans Mono", 11)).pack(side="left", padx=6)
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        for text, cmd in (("🔊 Dependencias bocinas", self._speaker_deps),
+                          ("🔔 Probar bocinas", self._test_speakers)):
+            tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550", command=cmd).pack(side="left", padx=(0, 6))
         self._peaks = []
         self._draw_spectrum()
 
@@ -1633,6 +1762,7 @@ class PanelRF(tk.Tk if tk else object):
             self.scan_status_var.set(f"No se pudo leer el CSV: {exc}")
 
     def _run_scan(self):
+        self._stop_live()
         if not shutil.which("rtl_power"):
             self.scan_status_var.set(
                 "rtl_power no está en esta máquina: copia el comando y córrelo en la HP 205, "
@@ -1805,6 +1935,7 @@ class PanelRF(tk.Tk if tk else object):
         self._draw_spectrum()
 
     def _listen_selected(self):
+        self._stop_live()
         peak = self._selected_peak()
         if not peak:
             self.scan_status_var.set("Primero escanea (o carga un CSV) y selecciona "
@@ -1840,19 +1971,19 @@ class PanelRF(tk.Tk if tk else object):
                             lambda t=text: self.scan_status_var.set("rtl_433: " + t[:180]))
 
             threading.Thread(target=read_events, daemon=True).start()
-        elif shutil.which("play"):
+        elif build_speaker_sink():
+            sink_argv = build_speaker_sink()
             self._listen_sink = subprocess.Popen(
-                ["play", "-r", "48000", "-t", "raw", "-e", "s", "-b", "16",
-                 "-c", "1", "-q", "-"], stdin=self._listen_proc.stdout,
+                sink_argv, stdin=self._listen_proc.stdout,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.scan_status_var.set(
-                f"▶ Escuchando {peak['freq']:.4f} MHz en {mode}… "
-                "■ Parar escucha para detener.")
+                f"▶ Escuchando {peak['freq']:.4f} MHz en {mode} "
+                f"vía {sink_argv[0]}… ■ Parar escucha para detener.")
         else:
             self._stop_listen()
             self.scan_status_var.set(
-                "Falta `play` (sox) para oír el audio aquí: usa «▶ Escucha en "
-                "terminal» o instala sox en la HP 205.")
+                "Sin salida de bocinas (play/paplay/aplay): pulsa «🔊 Dependencias "
+                "bocinas» para el comando de instalación.")
             return
         if seconds > 0:
             self.after(seconds * 1000, self._listen_timeout)
@@ -1897,6 +2028,160 @@ class PanelRF(tk.Tk if tk else object):
         self._draw_spectrum()
         return True
 
+    # -- tiempo real (espectro vivo + cascada) y bocinas ------------------------
+    def _start_live(self):
+        if self._live_thread is not None and self._live_thread.is_alive():
+            self.scan_status_var.set("El tiempo real ya está corriendo.")
+            return
+        if not shutil.which("rtl_power"):
+            self.scan_status_var.set(
+                "rtl_power no está en esta máquina: el tiempo real corre en la HP 205 "
+                "con el dongle libre.")
+            return
+        self._stop_listen()
+        self._live_stop.clear()
+        self._waterfall = []
+        band_label = self.scan_band_var.get()
+        _freq, _mode, gain, _env, ppm, offset = self._values()
+        lo, hi, _m, bin_khz = SCAN_BANDS[band_label]
+        shift = offset if hi < 30 else 0
+        out = os.path.join(tempfile.gettempdir(), "panel_rf_vivo.csv")
+        argv = ["rtl_power", "-f", f"{lo + shift:.3f}M:{hi + shift:.3f}M:{bin_khz}k",
+                "-g", f"{gain:.1f}", "-p", f"{ppm:.0f}", "-c", "20%", "-1", out]
+        self.scan_status_var.set(f"🔴 Tiempo real {band_label}: barriendo en vivo… "
+                                 "clic en un pico y ▶ Escuchar (eso para el vivo).")
+
+        def work():
+            while not self._live_stop.is_set():
+                try:
+                    proc = subprocess.run(argv, capture_output=True, text=True,
+                                          timeout=300)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    self._pending_ui.append(
+                        lambda exc=exc: self.scan_status_var.set(
+                            f"Tiempo real detenido: {exc}"))
+                    return
+                if proc.returncode != 0:
+                    msg = (proc.stderr or proc.stdout or "error").strip().splitlines()
+                    self._pending_ui.append(lambda: self.scan_status_var.set(
+                        "rtl_power falló en vivo: " + (msg[-1] if msg else "sin detalle") +
+                        " (¿dongle ocupado por rtl_tcp/GQRX?)"))
+                    return
+                try:
+                    with open(out, encoding="utf-8", errors="replace") as fh:
+                        points = parse_rtl_power_csv(fh.read())
+                except OSError:
+                    points = []
+                if shift:
+                    points = [(f - shift, v) for f, v in points]
+                if points:
+                    self._pending_ui.append(
+                        lambda pts=points: self._analyze_live(pts, band_label))
+
+        self._live_thread = threading.Thread(target=work, daemon=True)
+        self._live_thread.start()
+
+    def _stop_live(self):
+        self._live_stop.set()
+
+    def _analyze_live(self, points, band_label):
+        try:
+            threshold = float(str(self.scan_threshold_var.get()).replace(",", "."))
+        except ValueError:
+            threshold = 10.0
+        band = SCAN_BANDS[band_label]
+        floor, peaks, quiet = find_peaks(
+            points, threshold_db=threshold,
+            min_separation_mhz=max(band[3] * 3, 25) / 1000.0)
+        selected_freq = self._scan_selected["freq"] if self._scan_selected else None
+        self._scan_points = points
+        self._scan_floor = floor
+        self._scan_quiet = quiet
+        self._peaks = peaks
+        if selected_freq is not None:  # conservar la selección entre barridos
+            nearest = min(points, key=lambda pt: abs(pt[0] - selected_freq))
+            self._scan_selected = {"freq": nearest[0], "level": nearest[1],
+                                   "snr": nearest[1] - floor}
+        elif peaks:
+            self._scan_selected = peaks[0]
+        self._waterfall.append([v for _f, v in points])
+        self._waterfall = self._waterfall[-48:]
+        self.peak_list.delete(0, "end")
+        for i, peak in enumerate(peaks, 1):
+            self.peak_list.insert(
+                "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
+                       f"SNR {peak['snr']:5.1f} dB   escucha en {band[2]}")
+        top = f" · pico {peaks[0]['freq']:.4f} MHz SNR {peaks[0]['snr']:.1f} dB" \
+            if peaks else ""
+        self.scan_status_var.set(
+            f"🔴 En vivo {band_label} · {time.strftime('%H:%M:%S')} · piso "
+            f"{floor:.1f} dB · {len(peaks)} pico(s){top}")
+        self._draw_spectrum()
+        self._draw_waterfall()
+
+    def _draw_waterfall(self):
+        if not hasattr(self, "waterfall"):
+            return
+        canvas = self.waterfall
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 400)
+        height = max(canvas.winfo_height(), 60)
+        if not self._waterfall or self._scan_floor is None:
+            canvas.create_text(width / 2, height / 2, fill=MUTED,
+                               font=("DejaVu Sans", 10),
+                               text="Cascada: 🔴 Tiempo real la llena barrido a barrido")
+            return
+        rows = self._waterfall
+        row_h = height / max(len(rows), 1)
+        cols = min(len(rows[-1]), 220)
+        col_w = (width - 72) / cols
+        for r, levels in enumerate(rows):
+            y = height - (r + 1) * row_h  # lo más nuevo abajo
+            step = len(levels) / cols
+            for c in range(cols):
+                level = levels[min(len(levels) - 1, int(c * step))]
+                x = 56 + c * col_w
+                canvas.create_rectangle(
+                    x, y, x + col_w + 1, y + row_h + 1,
+                    fill=waterfall_color(level, self._scan_floor), outline="")
+        canvas.create_text(52, 10, anchor="e", fill=MUTED,
+                           font=("DejaVu Sans", 9), text="antes")
+        canvas.create_text(52, height - 10, anchor="e", fill=MUTED,
+                           font=("DejaVu Sans", 9), text="ahora")
+
+    def _speaker_deps(self):
+        lines = ["Dependencias de bocinas / escucha:"]
+        for tool, pkg, use, ok in speaker_dependencies():
+            lines.append(f"{'✓' if ok else '✗'} {tool} ({pkg}) — {use}")
+        sink = build_speaker_sink()
+        lines.append("")
+        lines.append("Salida que usará el panel: " +
+                     (sink[0] if sink else "ninguna — instala las dependencias"))
+        lines.append("")
+        lines.append("Instalar en la HP 205:")
+        lines.append(SPEAKER_INSTALL)
+        lines.append("")
+        lines.append("Ver tus salidas: pactl list short sinks · "
+                      "volumen: alsamixer / pavucontrol")
+        self.clipboard_clear()
+        self.clipboard_append(SPEAKER_INSTALL)
+        messagebox.showinfo("Dependencias de bocinas", "\n".join(lines))
+        self.scan_status_var.set("Comando de instalación de bocinas copiado.")
+
+    def _test_speakers(self):
+        if shutil.which("play"):
+            subprocess.Popen(["play", "-q", "-n", "synth", "1", "sine", "880",
+                              "gain", "-12"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.scan_status_var.set("🔔 Tono 880 Hz por play (sox)… ¿se oyó?")
+        elif shutil.which("speaker-test"):
+            subprocess.Popen(["speaker-test", "-t", "sine", "-f", "880", "-l", "1"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.scan_status_var.set("🔔 Tono 880 Hz por speaker-test… ¿se oyó?")
+        else:
+            self.scan_status_var.set(
+                "Sin play ni speaker-test: pulsa «🔊 Dependencias bocinas».")
+
     def _build_auto(self, parent):
         """Pestaña Automatización (Fase 1): recetas con log, paro y dry-run."""
         frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -1934,10 +2219,11 @@ class PanelRF(tk.Tk if tk else object):
         self.auto_desc.pack(anchor="w", padx=14, pady=(4, 2))
         self._label(frame, "", textvariable=self.auto_status_var, fg=MUTED,
                     font=("DejaVu Sans", 10)).pack(anchor="w", padx=14, pady=(0, 4))
-        self.auto_log = tk.Text(frame, height=20, width=118, bg="#050c0f", fg="#9fe8d8",
-                                relief="flat", wrap="word",
-                                font=("DejaVu Sans Mono", 10), padx=12, pady=8)
-        self.auto_log.pack(fill="both", expand=True, padx=10, pady=(0, 12))
+        self.auto_log = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, height=20, width=118, bg="#050c0f", fg="#9fe8d8",
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 10), padx=12, pady=8),
+            fill="both", expand=True, padx=10, pady=(0, 12))
         self._runner = None
         self._auto_queue = []
         self._auto_describe()
@@ -2137,6 +2423,7 @@ class PanelRF(tk.Tk if tk else object):
         self.status_var.set("Copiado al portapapeles. Pégalo en la terminal de la HP 205.")
 
     def _close(self):
+        self._stop_live()
         self._stop_listen()
         freq, mode, gain, env, ppm, offset = self._values()
         try:
