@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 try:
     import tkinter as tk
@@ -471,6 +472,482 @@ def recommendation(freq_mhz, mode, gain, env, ppm, offset_mhz, noise=None, peak=
     return "\n".join(lines)
 
 
+# ----------------------------------------------------------------------------
+# Motor de automatización (Fases 0-2): recetas, CLI headless y systemd
+# ----------------------------------------------------------------------------
+
+RECIPES = {
+    "calibracion-automatica": {
+        "descripcion": "Barre ganancias con rtl_power, mide piso/SNR, detecta "
+                       "saturación y guarda la ganancia óptima de la banda.",
+        "pasos": [
+            {"accion": "calibrar_ganancia"},
+            {"accion": "registrar"},
+        ],
+    },
+    "escaneo-escucha": {
+        "descripcion": "Escanea la banda, rankea picos sobre el piso de ruido, "
+                       "sintoniza el mejor y lo escucha unos segundos.",
+        "pasos": [
+            {"accion": "escanear"},
+            {"accion": "seleccionar_escucha", "snr_min_db": 10},
+            {"accion": "escuchar", "segundos": 20},
+            {"accion": "registrar"},
+        ],
+    },
+    "descubrimiento-filtro": {
+        "descripcion": "Descubre sensores rtl_433 (modelo/id/channel), resume "
+                       "quién transmite y deja el filtro -R/ids/canales armado.",
+        "pasos": [
+            {"accion": "descubrir_sensores", "segundos": 60},
+            {"accion": "filtrar"},
+            {"accion": "registrar"},
+        ],
+    },
+    "vigilancia-433": {
+        "descripcion": "Vigila tus sensores filtrados, alerta si entra un id "
+                       "nuevo o cae la batería y publica el resumen por MQTT.",
+        "pasos": [
+            {"accion": "vigilar", "segundos": 120},
+            {"accion": "publicar_mqtt"},
+            {"accion": "registrar"},
+        ],
+    },
+}
+
+RECIPE_ACTIONS = {"calibrar_ganancia", "escanear", "seleccionar_escucha",
+                  "escuchar", "descubrir_sensores", "filtrar", "vigilar",
+                  "publicar_mqtt", "registrar"}
+HARDWARE_ACTIONS = {"calibrar_ganancia", "escanear", "escuchar",
+                    "descubrir_sensores", "vigilar"}
+
+
+def validate_recipe(recipe):
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("pasos"), list) \
+            or not recipe["pasos"]:
+        raise ValueError("receta sin pasos")
+    for step in recipe["pasos"]:
+        if not isinstance(step, dict) or step.get("accion") not in RECIPE_ACTIONS:
+            raise ValueError(f"acción no permitida: {step!r}")
+    return recipe
+
+
+def load_recipe_file(path):
+    with open(path, encoding="utf-8") as fh:
+        recipe = json.load(fh)
+    validate_recipe(recipe)
+    recipe.setdefault("nombre", os.path.splitext(os.path.basename(path))[0])
+    return recipe
+
+
+def systemd_units(recipe_name, calendar="*-*-* 07:00:00", workdir="~/panel-pc-rf"):
+    """Unidades systemd de usuario para correr una receta con horario."""
+    workdir = os.path.expanduser(workdir)
+    service = f"""[Unit]
+Description=Panel RF receta {recipe_name}
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={workdir}
+ExecStart=/usr/bin/python3 {workdir}/panel/panel_rf_tkinter.py --auto {recipe_name} --salida {workdir}/panel/capturas
+"""
+    timer = f"""[Unit]
+Description=Horario Panel RF {recipe_name}
+
+[Timer]
+OnCalendar={calendar}
+Persistent=true
+Unit=panel-rf-{recipe_name}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+class RecipeRunner:
+    """Ejecuta una receta paso a paso: log, paro, timeout y candado de dongle.
+    Solo recepción. Con dry_run=True usa datos sintéticos y no toca hardware."""
+
+    def __init__(self, context=None, dry_run=False, log=None, salida="capturas"):
+        self.ctx = {
+            "freq": 433.92, "mode": "AM", "gain": 32.8, "env": ENVIRONMENTS[1],
+            "ppm": -9, "offset": 0, "banda": list(SCAN_BANDS)[0],
+            "protocolos": "", "model": "", "ids": "", "canales": "",
+            "broker": "localhost:1883", "alertas": [],
+        }
+        if context:
+            self.ctx.update(context)
+        self.dry_run = dry_run
+        self.salida = salida
+        self._log_cb = log or (lambda line: print(line, flush=True))
+        self.log_lines = []
+        self.stop_event = threading.Event()
+        self._lock_fh = None
+
+    def log(self, line):
+        stamp = time.strftime("%H:%M:%S")
+        text = f"[{stamp}] {line}"
+        self.log_lines.append(text)
+        self._log_cb(text)
+
+    def stop(self):
+        self.stop_event.set()
+
+    # -- infraestructura ------------------------------------------------------
+    def _acquire_lock(self):
+        try:
+            import fcntl
+        except ImportError:
+            return True
+        path = os.path.join(tempfile.gettempdir(), "panel_rf_dongle.lock")
+        self._lock_fh = open(path, "w")
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            self._lock_fh.close()
+            self._lock_fh = None
+            return False
+
+    def _release_lock(self):
+        if self._lock_fh:
+            self._lock_fh.close()
+            self._lock_fh = None
+
+    def _run(self, argv, timeout=120, timeout_ok=False):
+        """Corre un comando con paro y timeout; mata solo su grupo de procesos."""
+        self.log("$ " + " ".join(str(a) for a in argv))
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        deadline = time.time() + timeout
+        while proc.poll() is None:
+            if self.stop_event.is_set() or time.time() > deadline:
+                try:
+                    os.killpg(proc.pid, 15)
+                except (ProcessLookupError, PermissionError):
+                    proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, 9)
+                    except (ProcessLookupError, PermissionError):
+                        proc.kill()
+                    out, err = proc.communicate()
+                if self.stop_event.is_set():
+                    raise InterruptedError("paro pedido por el usuario")
+                if timeout_ok:
+                    return 0, out, err
+                raise TimeoutError(f"timeout {timeout}s: {argv[0]}")
+            time.sleep(0.1)
+        out, err = proc.communicate()
+        return proc.returncode, out, err
+
+    def _require(self, tool):
+        if not self.dry_run and not shutil.which(tool):
+            raise RuntimeError(f"falta {tool} en esta máquina "
+                               f"(en la HP 205: sudo apt install rtl-sdr rtl-433)")
+
+    def _sweep_points(self, lo, hi, bin_khz, gain):
+        """Un barrido rtl_power -> [(MHz, dB)] (o sintético en dry-run)."""
+        if self.dry_run:
+            center = (lo + hi) / 2
+            points = []
+            freq = lo
+            while freq <= hi:
+                level = -70.0
+                if abs(freq - center) < bin_khz / 1000:
+                    level = -42.0
+                elif abs(freq - (lo + (hi - lo) * 0.25)) < bin_khz / 1000:
+                    level = -58.0
+                points.append((round(freq, 4), level))
+                freq += bin_khz / 1000.0
+            return points
+        self._require("rtl_power")
+        out = os.path.join(tempfile.gettempdir(), "panel_rf_auto_escaneo.csv")
+        rc, _o, err = self._run(
+            ["rtl_power", "-f", f"{lo:.3f}M:{hi:.3f}M:{bin_khz}k",
+             "-g", f"{gain:.1f}", "-p", f"{self.ctx['ppm']:.0f}",
+             "-c", "20%", "-1", out], timeout=300)
+        if rc != 0:
+            raise RuntimeError("rtl_power falló: " +
+                               ((err or "").strip().splitlines() or ["sin detalle"])[-1])
+        with open(out, encoding="utf-8", errors="replace") as fh:
+            return parse_rtl_power_csv(fh.read())
+
+    def _rtl433_events(self, seconds, filtered=False):
+        if self.dry_run:
+            return [
+                {"model": "Nexus-TH", "id": 12345, "channel": 1,
+                 "temperature_C": 21.5, "battery_ok": 1, "snr": 18.0, "noise": -70},
+                {"model": "Nexus-TH", "id": 67890, "channel": 2,
+                 "temperature_C": 22.0, "battery_ok": 1, "snr": 15.0, "noise": -70},
+                {"model": "Acurite-606", "id": 999, "channel": 1,
+                 "temperature_C": 30.0, "battery_ok": 0, "snr": 9.0, "noise": -70},
+            ]
+        self._require("rtl_433")
+        argv = ["rtl_433", "-f", f"{self.ctx['freq']:.3f}M",
+                "-g", f"{nearest_gain(self.ctx['gain']):.1f}",
+                "-p", f"{self.ctx['ppm']:.0f}", "-s", "250k",
+                "-M", "level", "-M", "time:iso", "-F", "json"]
+        if filtered:
+            argv += [f"-R{p}" if False else x
+                     for p in parse_protocols(self.ctx["protocolos"])
+                     for x in ("-R", str(p))]
+        _rc, out, _err = self._run(argv, timeout=seconds, timeout_ok=True)
+        events = []
+        for line in out.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        return events
+
+    # -- pasos ------------------------------------------------------------------
+    def _step_calibrar_ganancia(self, step):
+        lo, hi, _mode, bin_khz = SCAN_BANDS[self.ctx["banda"]]
+        shift = self.ctx["offset"] if hi < 30 else 0
+        start, _l, _h = suggested_gain(self.ctx["freq"], "NFM", self.ctx["env"])
+        gains = sorted({nearest_gain(start - 7), start, nearest_gain(start + 7)})
+        results, prev = [], None
+        for gain in gains:
+            if self.dry_run:
+                floor = {gains[0]: -72.0, gains[1]: -70.0, gains[-1]: -61.0}[gain]
+                peak = {gains[0]: -50.0, gains[1]: -42.0, gains[-1]: -40.0}[gain]
+                stats = {"mediana": floor, "pico": peak, "snr_pico": peak - floor}
+            else:
+                center = (lo + hi) / 2 + shift
+                points = self._sweep_points(center - 0.15, center + 0.15, 10, gain)
+                stats = noise_floor_stats([v for _f, v in points])
+            penalty = 0.0
+            if prev is not None:
+                floor_rise = stats["mediana"] - prev[1]["mediana"]
+                gain_rise = gain - prev[0]
+                if floor_rise > gain_rise + 5:  # el piso salta: saturación
+                    penalty = (floor_rise - gain_rise) * 1.5
+            score = stats["snr_pico"] - penalty
+            results.append((gain, stats, score))
+            prev = (gain, stats)
+            self.log(f"ganancia {gain:.1f} dB · piso {stats['mediana']:.1f} dB · "
+                     f"pico {stats['pico']:.1f} dB · SNR {stats['snr_pico']:.1f} dB"
+                     + (f" · penalización saturación {penalty:.1f}" if penalty else ""))
+        best_gain, best_stats, _score = max(results, key=lambda r: r[2])
+        self.ctx["gain"] = best_gain
+        self.ctx["piso_ruido"] = best_stats["mediana"]
+        self.log(f"✓ ganancia óptima {best_gain:.1f} dB para {self.ctx['banda']}")
+        if not self.dry_run:
+            os.makedirs(self.salida, exist_ok=True)
+            path = os.path.join(self.salida, "perfiles_ganancia.json")
+            profiles = {}
+            if os.path.exists(path):
+                try:
+                    profiles = json.load(open(path, encoding="utf-8"))
+                except (OSError, ValueError):
+                    profiles = {}
+            profiles[self.ctx["banda"]] = {"gain": best_gain,
+                                           "piso": best_stats["mediana"],
+                                           "fecha": time.strftime("%Y-%m-%d %H:%M:%S")}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(profiles, fh, indent=1, ensure_ascii=False)
+            self.log(f"perfil guardado en {path}")
+
+    def _step_escanear(self, step):
+        lo, hi, mode, bin_khz = SCAN_BANDS[self.ctx["banda"]]
+        shift = self.ctx["offset"] if hi < 30 else 0
+        points = self._sweep_points(lo + shift, hi + shift, bin_khz, self.ctx["gain"])
+        if shift:
+            points = [(f - shift, v) for f, v in points]
+        floor, peaks, quiet = find_peaks(
+            points, threshold_db=float(step.get("umbral_db", 10)),
+            min_separation_mhz=max(bin_khz * 3, 25) / 1000.0)
+        self.ctx.update({"piso_ruido": floor, "picos": peaks,
+                         "canal_tranquilo": quiet, "mode": mode})
+        self.log(f"escaneo {self.ctx['banda']}: {len(points)} bins · piso {floor:.1f} dB · "
+                 f"{len(peaks)} pico(s) · tranquilo {quiet['freq']:.4f} MHz")
+        for peak in peaks[:5]:
+            self.log(f"  {peak['freq']:.4f} MHz · {peak['level']:.1f} dB · SNR {peak['snr']:.1f} dB")
+
+    def _step_seleccionar_escucha(self, step):
+        peaks = self.ctx.get("picos") or []
+        snr_min = float(step.get("snr_min_db", 10))
+        chosen = next((p for p in peaks if p["snr"] >= snr_min), None)
+        if not chosen:
+            raise RuntimeError(f"ningún pico supera SNR {snr_min:g} dB; "
+                               "revisa antena/ganancia o baja el umbral")
+        self.ctx["freq"] = round(chosen["freq"], 4)
+        self.log(f"✓ escucha seleccionada: {chosen['freq']:.4f} MHz en "
+                 f"{self.ctx['mode']} (SNR {chosen['snr']:.1f} dB)")
+
+    def _step_escuchar(self, step):
+        seconds = int(step.get("segundos", 20))
+        cmds = build_commands(self.ctx["freq"], self.ctx["mode"], self.ctx["gain"],
+                              self.ctx["ppm"], self.ctx["offset"])
+        cmd = cmds.get("rtl_433") if 300 <= self.ctx["freq"] <= 1000 \
+            and self.ctx["mode"] == "AM" else cmds["rtl_fm"]
+        self.ctx["comando_escucha"] = cmd
+        if self.dry_run:
+            self.log(f"[dry-run] escucharía {seconds}s: {cmd}")
+            return
+        self._require("rtl_fm")
+        _m, rtl_mode, sample, _n = MODES[self.ctx["mode"]]
+        tuned = self.ctx["freq"] + (self.ctx["offset"] if self.ctx["freq"] < 30 else 0)
+        argv = ["rtl_fm", "-f", f"{tuned:.6f}M", "-M", rtl_mode, "-s", str(sample),
+                "-g", f"{nearest_gain(self.ctx['gain']):.1f}",
+                "-p", f"{self.ctx['ppm']:.0f}"]
+        self.log(f"escuchando {seconds}s: {' '.join(argv)}")
+        source = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+        sink = None
+        try:
+            if shutil.which("play"):
+                sink = subprocess.Popen(
+                    ["play", "-r", "48000", "-t", "raw", "-e", "s", "-b", "16",
+                     "-c", "1", "-q", "-"], stdin=source.stdout,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                os.makedirs(self.salida, exist_ok=True)
+                path = os.path.join(self.salida,
+                                    time.strftime("escucha_%Y%m%d_%H%M%S.raw"))
+                sink = open(path, "wb")
+                self.log(f"sin `play`: grabando audio crudo en {path}")
+            deadline = time.time() + seconds
+            while time.time() < deadline and not self.stop_event.is_set():
+                if sink is not None and not hasattr(sink, "write"):
+                    pass
+                elif hasattr(sink, "write"):
+                    chunk = source.stdout.read(8192)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+                    continue
+                time.sleep(0.1)
+        finally:
+            try:
+                os.killpg(source.pid, 15)
+            except (ProcessLookupError, PermissionError):
+                source.terminate()
+            if sink is not None and hasattr(sink, "terminate"):
+                sink.terminate()
+            elif sink is not None:
+                sink.close()
+        if self.stop_event.is_set():
+            raise InterruptedError("paro pedido por el usuario")
+        self.log("✓ escucha terminada")
+
+    def _step_descubrir_sensores(self, step):
+        events = self._rtl433_events(int(step.get("segundos", 60)))
+        summary = {}
+        for event in events:
+            key = (str(event.get("model", "?")), str(event.get("id", "")),
+                   str(event.get("channel", "")))
+            summary[key] = summary.get(key, 0) + 1
+        self.ctx["sensores"] = [{"model": k[0], "id": k[1], "channel": k[2],
+                                 "veces": v} for k, v in
+                                sorted(summary.items(), key=lambda kv: -kv[1])]
+        self.log(f"descubrimiento: {len(events)} mensaje(s), "
+                 f"{len(summary)} sensor(es) distinto(s)")
+        for sensor in self.ctx["sensores"][:10]:
+            self.log(f"  {sensor['model']} · id {sensor['id']} · canal "
+                     f"{sensor['channel']} · x{sensor['veces']}")
+
+    def _step_filtrar(self, step):
+        cmds = build_rtl433_filter(self.ctx["freq"], self.ctx["gain"], self.ctx["ppm"],
+                                   self.ctx["protocolos"], self.ctx["model"],
+                                   self.ctx["ids"], self.ctx["canales"],
+                                   self.ctx["broker"])
+        self.ctx["comando_filtro"] = cmds["jq"]
+        self.log("filtro armado: " + cmds["jq"])
+
+    def _step_vigilar(self, step):
+        events = self._rtl433_events(int(step.get("segundos", 120)), filtered=True)
+        known = set(parse_value_list(self.ctx["ids"]))
+        kept = [e for e in events if filter_match(e, self.ctx["model"],
+                                                  self.ctx["ids"], self.ctx["canales"])]
+        for event in events:
+            if known and str(event.get("id", "")) not in known:
+                alert = f"id nuevo {event.get('id')} ({event.get('model')})"
+                if alert not in self.ctx["alertas"]:
+                    self.ctx["alertas"].append(alert)
+                    self.log("⚠ " + alert)
+            if event.get("battery_ok") == 0:
+                alert = f"batería baja id {event.get('id')} ({event.get('model')})"
+                if alert not in self.ctx["alertas"]:
+                    self.ctx["alertas"].append(alert)
+                    self.log("⚠ " + alert)
+        self.ctx["eventos"] = kept
+        self.log(f"vigilancia: {len(events)} mensaje(s), {len(kept)} de tus "
+                 f"sensores, {len(self.ctx['alertas'])} alerta(s)")
+
+    def _step_publicar_mqtt(self, step):
+        payload = json.dumps({"receta": self.ctx.get("receta"),
+                              "freq": self.ctx["freq"], "gain": self.ctx["gain"],
+                              "piso_ruido": self.ctx.get("piso_ruido"),
+                              "alertas": self.ctx["alertas"],
+                              "sensores": self.ctx.get("sensores", [])},
+                             ensure_ascii=False)
+        host, _, port = str(self.ctx["broker"]).partition(":")
+        if self.dry_run or not shutil.which("mosquitto_pub"):
+            self.log(f"[{'dry-run' if self.dry_run else 'sin mosquitto_pub'}] "
+                     f"MQTT {self.ctx['broker']} rtl_433/resumen: {payload}")
+            return
+        argv = ["mosquitto_pub", "-h", host, "-p", port or "1883",
+                "-t", "rtl_433/resumen", "-m", payload]
+        user, password = os.environ.get("MQTT_USERNAME"), os.environ.get("MQTT_PASSWORD")
+        if user:
+            argv += ["-u", user]
+        if password:
+            argv += ["-P", password]
+        rc, _o, err = self._run(argv, timeout=30)
+        if rc != 0:
+            raise RuntimeError("mosquitto_pub falló: " + (err or "").strip())
+        self.log("✓ resumen publicado en MQTT rtl_433/resumen")
+
+    def _step_registrar(self, step):
+        os.makedirs(self.salida, exist_ok=True)
+        path = os.path.join(self.salida, "automatizacion.jsonl")
+        record = {"fecha": time.strftime("%Y-%m-%d %H:%M:%S"),
+                  "receta": self.ctx.get("receta"), "dry_run": self.dry_run,
+                  "freq": self.ctx["freq"], "mode": self.ctx["mode"],
+                  "gain": self.ctx["gain"], "piso_ruido": self.ctx.get("piso_ruido"),
+                  "picos": self.ctx.get("picos", []),
+                  "sensores": self.ctx.get("sensores", []),
+                  "alertas": self.ctx["alertas"]}
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self.log(f"registro en {path}")
+
+    # -- ejecución ---------------------------------------------------------------
+    def run(self, recipe):
+        validate_recipe(recipe)
+        self.ctx["receta"] = recipe.get("nombre", "receta")
+        needs_hw = any(s["accion"] in HARDWARE_ACTIONS for s in recipe["pasos"])
+        self.log(f"▶ receta {self.ctx['receta']}"
+                 + (" [dry-run, datos sintéticos]" if self.dry_run else ""))
+        if needs_hw and not self.dry_run and not self._acquire_lock():
+            self.log("✗ dongle ocupado por otra tarea del panel; receta abortada")
+            return {"ok": False, "error": "dongle ocupado", "contexto": self.ctx}
+        try:
+            for i, step in enumerate(recipe["pasos"], 1):
+                if self.stop_event.is_set():
+                    raise InterruptedError("paro pedido por el usuario")
+                self.log(f"paso {i}/{len(recipe['pasos'])}: {step['accion']}")
+                getattr(self, "_step_" + step["accion"])(step)
+            self.log(f"✓ receta {self.ctx['receta']} terminada")
+            return {"ok": True, "contexto": self.ctx}
+        except InterruptedError as exc:
+            self.log(f"■ receta detenida: {exc}")
+            return {"ok": False, "error": str(exc), "contexto": self.ctx}
+        except Exception as exc:  # el log es el reporte; no tumbar el panel
+            self.log(f"✗ receta falló: {exc}")
+            return {"ok": False, "error": str(exc), "contexto": self.ctx}
+        finally:
+            self._release_lock()
+
+
+
 def self_test():
     assert nearest_gain(33) == 32.8
     assert nearest_gain(50) == 49.6
@@ -510,9 +987,19 @@ def self_test():
     floor, peaks, quiet = find_peaks(pts, threshold_db=10, min_separation_mhz=0.05)
     assert floor == -70 and len(peaks) == 2 and abs(peaks[0]["freq"] - 433.25) < 0.01
     assert quiet["level"] == -71  # bordes recortados
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, recipe in RECIPES.items():
+            runner = RecipeRunner({"ids": "12345,67890", "canales": "1,2",
+                                   "model": "Nexus", "protocolos": "40"},
+                                  dry_run=True, log=lambda _l: None, salida=tmp)
+            result = runner.run({"nombre": name, **recipe})
+            assert result["ok"], (name, result, runner.log_lines)
+        assert os.path.exists(os.path.join(tmp, "automatizacion.jsonl"))
+    service, timer = systemd_units("vigilancia-433")
+    assert "--auto vigilancia-433" in service and "OnCalendar" in timer
     print("self-test OK: ganancia discreta, antena 433.92, comandos FT8+upconverter, "
           "avisos HF/868, SNR, filtro rtl_433 -R/id/channel, calibración/piso de ruido, "
-          "escaneo/picos")
+          "escaneo/picos, motor de recetas dry-run x4, systemd")
     return 0
 
 
@@ -558,6 +1045,10 @@ class PanelRF(tk.Tk if tk else object):
         self.scan_band_var = tk.StringVar(value=list(SCAN_BANDS)[0])
         self.scan_threshold_var = tk.StringVar(value="10")
         self.scan_status_var = tk.StringVar(value="Sin escaneo todavía.")
+        self.recipe_var = tk.StringVar(value=list(RECIPES)[0])
+        self.dry_run_var = tk.BooleanVar(value=True)
+        self.auto_status_var = tk.StringVar(value="Sin receta en curso.")
+        self._pending_ui = []  # hilos -> ventana, solo el hilo principal toca Tk
         self.ghosts_var = tk.BooleanVar(value=False)
         self.lost_var = tk.BooleanVar(value=False)
         self.note_var = tk.StringVar(value="Elige un preset o escribe la frecuencia. Solo recepción.")
@@ -607,10 +1098,12 @@ class PanelRF(tk.Tk if tk else object):
         tab_filter = tk.Frame(self.notebook, bg=BG)
         tab_cal = tk.Frame(self.notebook, bg=BG)
         tab_scan = tk.Frame(self.notebook, bg=BG)
+        tab_auto = tk.Frame(self.notebook, bg=BG)
         self.notebook.add(tab_panel, text="  Panel RF  ")
         self.notebook.add(tab_filter, text="  Filtro rtl_433: un sensor  ")
         self.notebook.add(tab_cal, text="  Calibrar ganancia / ruido  ")
         self.notebook.add(tab_scan, text="  Escaneo y escucha  ")
+        self.notebook.add(tab_auto, text="  Automatización  ")
         self._tab_filter = tab_filter
 
         self.canvas = tk.Canvas(tab_panel, height=80, bg=PANEL, highlightthickness=1,
@@ -633,6 +1126,7 @@ class PanelRF(tk.Tk if tk else object):
         self._build_filter(tab_filter)
         self._build_calibration(tab_cal)
         self._build_scan(tab_scan)
+        self._build_auto(tab_auto)
 
     def _build_presets(self, main):
         frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -1083,15 +1577,16 @@ class PanelRF(tk.Tk if tk else object):
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
                 if proc.returncode != 0:
                     msg = (proc.stderr or proc.stdout or "error").strip().splitlines()
-                    self.after(0, lambda: self.scan_status_var.set(
+                    self._pending_ui.append(lambda: self.scan_status_var.set(
                         "rtl_power falló: " + (msg[-1] if msg else "sin detalle") +
                         " (¿dongle ocupado por rtl_tcp/GQRX?)"))
                     return
                 with open(out, encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
-                self.after(0, lambda: self._analyze_scan(text, "Escaneo"))
+                self._pending_ui.append(lambda: self._analyze_scan(text, "Escaneo"))
             except (OSError, subprocess.TimeoutExpired) as exc:
-                self.after(0, lambda: self.scan_status_var.set(f"Escaneo detenido: {exc}"))
+                self._pending_ui.append(
+                    lambda exc=exc: self.scan_status_var.set(f"Escaneo detenido: {exc}"))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1143,6 +1638,121 @@ class PanelRF(tk.Tk if tk else object):
         self.clipboard_clear()
         self.clipboard_append(cmd)
         self.status_var.set("Sin terminal gráfica detectada: comando copiado, pégalo en tu terminal.")
+
+    def _build_auto(self, parent):
+        """Pestaña Automatización (Fase 1): recetas con log, paro y dry-run."""
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, pady=6)
+        self._label(frame, "AUTOMATIZACIÓN — RECETAS", fg=TEAL,
+                    font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(frame,
+                    "El motor ejecuta la receta paso a paso con los valores del Panel RF "
+                    "(frecuencia, ganancia, entorno, PPM, banda de escaneo y filtro rtl_433). "
+                    "Solo recepción, un dongle = una tarea, paro limpio. "
+                    "Dry-run usa datos sintéticos sin tocar el dongle. "
+                    "Sin ventana: python3 panel/panel_rf_tkinter.py --auto <receta> [--dry-run]",
+                    fg=MUTED, font=("DejaVu Sans", 10), justify="left",
+                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 4))
+        self._label(row, "Receta:").pack(side="left")
+        recipe_box = ttk.Combobox(row, textvariable=self.recipe_var, state="readonly",
+                                  values=list(RECIPES), width=26)
+        recipe_box.pack(side="left", padx=8)
+        recipe_box.bind("<<ComboboxSelected>>", lambda _e: self._auto_describe())
+        tk.Checkbutton(row, text="Dry-run (sin dongle)", variable=self.dry_run_var,
+                       bg=PANEL, fg=TEXT, selectcolor=PANEL2, activebackground=PANEL,
+                       activeforeground=TEAL).pack(side="left", padx=8)
+        tk.Button(row, text="▶ Ejecutar receta", bg="#14333b", fg=TEAL, relief="flat",
+                  activebackground="#1a4550", command=self._run_recipe).pack(side="left", padx=3)
+        tk.Button(row, text="■ Parar", bg="#3b1428", fg=MAGENTA, relief="flat",
+                  activebackground="#501a35", command=self._stop_recipe).pack(side="left", padx=3)
+        tk.Button(row, text="Copiar comando CLI", bg="#14333b", fg=TEAL, relief="flat",
+                  activebackground="#1a4550", command=self._copy_auto_cli).pack(side="left", padx=3)
+        self.auto_desc = self._label(frame, "", fg=AMBER, font=("DejaVu Sans", 10),
+                                     wraplength=1180, justify="left")
+        self.auto_desc.pack(anchor="w", padx=14, pady=(4, 2))
+        self._label(frame, "", textvariable=self.auto_status_var, fg=MUTED,
+                    font=("DejaVu Sans", 10)).pack(anchor="w", padx=14, pady=(0, 4))
+        self.auto_log = tk.Text(frame, height=20, width=118, bg="#050c0f", fg="#9fe8d8",
+                                relief="flat", wrap="word",
+                                font=("DejaVu Sans Mono", 10), padx=12, pady=8)
+        self.auto_log.pack(fill="both", expand=True, padx=10, pady=(0, 12))
+        self._runner = None
+        self._auto_queue = []
+        self._auto_describe()
+        self.after(150, self._poll_ui)
+
+    def _auto_describe(self):
+        if hasattr(self, "auto_desc"):
+            self.auto_desc.configure(
+                text=RECIPES[self.recipe_var.get()]["descripcion"])
+
+    def _auto_context(self):
+        freq, mode, gain, env, ppm, offset = self._values()
+        return {"freq": freq, "mode": mode, "gain": gain, "env": env, "ppm": ppm,
+                "offset": offset, "banda": self.scan_band_var.get(),
+                "protocolos": self.proto_var.get(), "model": self.model_var.get(),
+                "ids": self.sensor_id_var.get(), "canales": self.channel_var.get(),
+                "broker": self.broker_var.get()}
+
+    def _run_recipe(self):
+        if self._runner is not None:
+            self.auto_status_var.set("Ya hay una receta en curso; párala primero.")
+            return
+        name = self.recipe_var.get()
+        recipe = {"nombre": name, **RECIPES[name]}
+        salida = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capturas")
+        self._runner = RecipeRunner(self._auto_context(),
+                                    dry_run=self.dry_run_var.get(),
+                                    log=self._auto_queue.append, salida=salida)
+        self.auto_status_var.set(f"Ejecutando {name}…")
+        self._drain_auto_log()
+
+        def work():
+            result = self._runner.run(recipe)
+            self._pending_ui.append(lambda: self._recipe_done(result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll_ui(self):
+        self._drain_auto_log()
+        while self._pending_ui:
+            self._pending_ui.pop(0)()
+        self.after(150, self._poll_ui)
+
+    def _drain_auto_log(self):
+        while self._auto_queue:
+            self.auto_log.insert("end", self._auto_queue.pop(0) + "\n")
+            self.auto_log.see("end")
+
+    def _recipe_done(self, result):
+        self._drain_auto_log()
+        ctx = result["contexto"]
+        if result["ok"]:
+            self.auto_status_var.set(
+                f"✓ {ctx.get('receta')} terminada · {ctx['freq']} MHz · "
+                f"ganancia {ctx['gain']:.1f} dB")
+            self.freq_var.set(f"{ctx['freq']:g}")
+            self.mode_var.set(ctx["mode"])
+            self.gain_var.set(ctx["gain"])
+            self.update_panel()
+        else:
+            self.auto_status_var.set(f"Receta no completada: {result.get('error')}")
+        self._runner = None
+
+    def _stop_recipe(self):
+        if self._runner is not None:
+            self._runner.stop()
+            self.auto_status_var.set("Parando la receta…")
+
+    def _copy_auto_cli(self):
+        dry = " --dry-run" if self.dry_run_var.get() else ""
+        cmd = (f"python3 panel/panel_rf_tkinter.py --auto "
+               f"{self.recipe_var.get()}{dry} --salida panel/capturas")
+        self.clipboard_clear()
+        self.clipboard_append(cmd)
+        self.status_var.set("Comando CLI copiado.")
 
     # -- mapa de bandas ---------------------------------------------------------
     def _draw_map(self):
@@ -1273,9 +1883,71 @@ class PanelRF(tk.Tk if tk else object):
         self.destroy()
 
 
+def cli_auto(argv):
+    """CLI headless del motor: --auto-lista, --auto <receta>, --auto-receta
+    <archivo.json>, --auto-systemd <receta> [OnCalendar]. Opciones:
+    --dry-run, --salida <dir>, --banda <etiqueta>, --segundos <n>."""
+    def opt(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv and \
+            argv.index(name) + 1 < len(argv) else default
+
+    if "--auto-lista" in argv:
+        for name, recipe in RECIPES.items():
+            print(f"{name:26s} {recipe['descripcion']}")
+        return 0
+    if "--auto-systemd" in argv:
+        name = opt("--auto-systemd")
+        if name not in RECIPES:
+            print(f"Receta desconocida: {name}. Usa --auto-lista")
+            return 2
+        calendar = argv[argv.index("--auto-systemd") + 2] \
+            if len(argv) > argv.index("--auto-systemd") + 2 and \
+            not argv[argv.index("--auto-systemd") + 2].startswith("--") \
+            else "*-*-* 07:00:00"
+        service, timer = systemd_units(name, calendar)
+        print(f"# ~/.config/systemd/user/panel-rf-{name}.service\n{service}")
+        print(f"# ~/.config/systemd/user/panel-rf-{name}.timer\n{timer}")
+        print(f"# activar: systemctl --user daemon-reload && "
+              f"systemctl --user enable --now panel-rf-{name}.timer")
+        return 0
+
+    if "--auto-receta" in argv:
+        try:
+            recipe = load_recipe_file(opt("--auto-receta"))
+        except (OSError, ValueError) as exc:
+            print(f"No se pudo cargar la receta: {exc}")
+            return 2
+    elif "--auto" in argv:
+        name = opt("--auto")
+        if name not in RECIPES:
+            print(f"Receta desconocida: {name}. Usa --auto-lista")
+            return 2
+        recipe = {"nombre": name, **RECIPES[name]}
+    else:
+        return None
+
+    context = {}
+    if opt("--banda"):
+        if opt("--banda") not in SCAN_BANDS:
+            print("Banda desconocida. Opciones: " + ", ".join(SCAN_BANDS))
+            return 2
+        context["banda"] = opt("--banda")
+    if opt("--segundos"):
+        for step in recipe["pasos"]:
+            if "segundos" in step:
+                step["segundos"] = int(opt("--segundos"))
+    runner = RecipeRunner(context, dry_run="--dry-run" in argv,
+                          salida=opt("--salida", "capturas"))
+    result = runner.run(recipe)
+    return 0 if result["ok"] else 1
+
+
 def main():
     if "--self-test" in sys.argv:
         return self_test()
+    auto_rc = cli_auto(sys.argv[1:])
+    if auto_rc is not None:
+        return auto_rc
     if tk is None:
         print("Falta Tkinter. En Ubuntu:  sudo apt install python3-tk")
         return 2
