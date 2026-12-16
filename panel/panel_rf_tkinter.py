@@ -17,6 +17,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -564,6 +565,210 @@ def recommendation(freq_mhz, mode, gain, env, ppm, offset_mhz, noise=None, peak=
 
 
 # ----------------------------------------------------------------------------
+# Historial y anomalías vs línea base (SQLite en capturas/)
+# ----------------------------------------------------------------------------
+
+MONITOR_COLORS = {
+    "comando": "#35d0ff",   # comando ejecutado / por ejecutar
+    "paso": "#19e3c2",      # paso de receta / acción en curso
+    "ok": "#3dff8f",        # realizado con éxito
+    "alerta": "#f5b041",    # aviso / batería / saturación
+    "anomalia": "#ff7ac3",  # anomalía vs línea base
+    "error": "#ff2d6b",     # falló / falta herramienta
+    "titulo": "#ff2d96",    # encabezado de sección
+    "info": "#9fe8d8",      # dato normal
+}
+
+
+def classify_line(line):
+    """Color de una línea de monitor según su realización/comando."""
+    text = line.strip()
+    body = text.split("] ", 1)[-1] if text.startswith("[") and "] " in text else text
+    low = body.lower()
+    if "anomal" in low or body.startswith("⚠ anomal"):
+        return "anomalia"
+    if body.startswith(("✗", "■")) or "falló" in low or "no está" in low \
+            or low.startswith("falta") or "error" in low:
+        return "error"
+    if body.startswith("⚠") or "batería baja" in low or "satur" in low \
+            or "ocupado" in low:
+        return "alerta"
+    if body.startswith("$") or body.startswith(("[rtl_", "[gqrx", "rtl_", "timeout ",
+                                               "sudo ", "python3 ", "jq ", "mosquitto")):
+        return "comando"
+    if body.startswith("✓") or "terminada" in low or "óptima" in low \
+            or "guardado" in low or "publicado" in low:
+        return "ok"
+    if body.startswith(("paso ", "▶", "🔴")) or "ejecutando" in low \
+            or "escuchando" in low or "escaneando" in low:
+        return "paso"
+    if body and (body == body.upper() and any(c.isalpha() for c in body)
+                 or body.endswith(":")):
+        return "titulo"
+    return "info"
+
+
+class HistorialRF:
+    """Guarda barridos y picos, aprende la línea base por banda/bin y marca
+    anomalías: salto de nivel vs base, emisor nuevo fuerte y emisor que
+    desaparece. La base es una media móvil por bin (muestras >= 3 para juzgar)."""
+
+    def __init__(self, db_path):
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        self.conn = sqlite3.connect(db_path)
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS barridos(
+                id INTEGER PRIMARY KEY, fecha TEXT, banda TEXT, piso REAL,
+                bins INTEGER, origen TEXT);
+            CREATE TABLE IF NOT EXISTS picos(
+                id INTEGER PRIMARY KEY, barrido_id INTEGER, fecha TEXT,
+                banda TEXT, freq REAL, nivel REAL, snr REAL);
+            CREATE TABLE IF NOT EXISTS linea_base(
+                banda TEXT, bin_freq REAL, nivel_base REAL, nivel_max REAL,
+                muestras INTEGER, actualizado TEXT,
+                PRIMARY KEY(banda, bin_freq));
+            CREATE TABLE IF NOT EXISTS anomalias(
+                id INTEGER PRIMARY KEY, fecha TEXT, banda TEXT, freq REAL,
+                nivel REAL, snr REAL, base_nivel REAL, delta REAL, tipo TEXT);
+        """)
+        self.conn.commit()
+
+    @staticmethod
+    def bin_freq(freq, bin_khz):
+        step = bin_khz / 1000.0
+        return round(round(freq / step) * step, 6)
+
+    def linea_base(self, banda):
+        rows = self.conn.execute(
+            "SELECT bin_freq, nivel_base, nivel_max, muestras FROM linea_base "
+            "WHERE banda=?", (banda,)).fetchall()
+        return {r[0]: {"nivel_base": r[1], "nivel_max": r[2], "muestras": r[3]}
+                for r in rows}
+
+    def registrar_barrido(self, banda, points, floor, peaks, origen="escaneo",
+                          umbral_db=12.0, aprender=True):
+        """Registra un barrido, detecta anomalías contra la base ANTES de
+        aprender de él, y luego actualiza la base. Devuelve anomalías."""
+        fecha = time.strftime("%Y-%m-%d %H:%M:%S")
+        _lo, _hi, _mode, bin_khz = SCAN_BANDS[banda]
+        base = self.linea_base(banda)
+        anomalias = []
+        peak_bins = set()
+        for peak in peaks:
+            key = self.bin_freq(peak["freq"], bin_khz)
+            peak_bins.add(key)
+            known = base.get(key)
+            if known and known["muestras"] >= 3:
+                delta = peak["level"] - known["nivel_base"]
+                if delta >= umbral_db:
+                    anomalias.append({"freq": peak["freq"], "nivel": peak["level"],
+                                      "snr": peak["snr"], "base_nivel": known["nivel_base"],
+                                      "delta": delta, "tipo": "salto"})
+            elif peak["snr"] >= 20 and base and \
+                    max(v["muestras"] for v in base.values()) >= 3:
+                anomalias.append({"freq": peak["freq"], "nivel": peak["level"],
+                                  "snr": peak["snr"],
+                                  "base_nivel": known["nivel_base"] if known else floor,
+                                  "delta": peak["level"] - floor, "tipo": "nuevo"})
+        # emisores fuertes de la base que ya no están
+        current = {self.bin_freq(f, bin_khz): v for f, v in points}
+        for key, known in base.items():
+            if known["muestras"] >= 3 and known["nivel_base"] >= floor + 15 \
+                    and key not in peak_bins \
+                    and current.get(key, floor) <= floor + 3:
+                anomalias.append({"freq": key, "nivel": current.get(key, floor),
+                                  "snr": current.get(key, floor) - floor,
+                                  "base_nivel": known["nivel_base"],
+                                  "delta": current.get(key, floor) - known["nivel_base"],
+                                  "tipo": "desaparecio"})
+        cur = self.conn.execute(
+            "INSERT INTO barridos(fecha,banda,piso,bins,origen) VALUES(?,?,?,?,?)",
+            (fecha, banda, floor, len(points), origen))
+        barrido_id = cur.lastrowid
+        self.conn.executemany(
+            "INSERT INTO picos(barrido_id,fecha,banda,freq,nivel,snr) "
+            "VALUES(?,?,?,?,?,?)",
+            [(barrido_id, fecha, banda, p["freq"], p["level"], p["snr"])
+             for p in peaks])
+        self.conn.executemany(
+            "INSERT INTO anomalias(fecha,banda,freq,nivel,snr,base_nivel,delta,tipo) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            [(fecha, banda, a["freq"], a["nivel"], a["snr"], a["base_nivel"],
+              a["delta"], a["tipo"]) for a in anomalias])
+        if aprender:
+            for freq, level in points:
+                key = self.bin_freq(freq, bin_khz)
+                known = base.get(key)
+                if known:
+                    muestras = known["muestras"] + 1
+                    alpha = 1.0 / min(muestras, 20)
+                    nivel_base = known["nivel_base"] + alpha * (level - known["nivel_base"])
+                    nivel_max = max(known["nivel_max"], level)
+                else:
+                    muestras, nivel_base, nivel_max = 1, level, level
+                self.conn.execute(
+                    "INSERT INTO linea_base VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(banda,bin_freq) DO UPDATE SET "
+                    "nivel_base=excluded.nivel_base, nivel_max=excluded.nivel_max, "
+                    "muestras=excluded.muestras, actualizado=excluded.actualizado",
+                    (banda, key, nivel_base, nivel_max, muestras, fecha))
+        self.conn.commit()
+        return anomalias
+
+    def resumen(self, banda=None):
+        where = "WHERE banda=?" if banda else ""
+        args = (banda,) if banda else ()
+        barridos = self.conn.execute(
+            f"SELECT COUNT(*), MIN(fecha), MAX(fecha) FROM barridos {where}",
+            args).fetchone()
+        anomalias = self.conn.execute(
+            f"SELECT COUNT(*) FROM anomalias {where}", args).fetchone()[0]
+        base = self.conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(muestras),0) FROM linea_base {where}",
+            args).fetchone()
+        top = self.conn.execute(
+            f"SELECT freq, COUNT(*) veces, MAX(nivel) FROM picos {where} "
+            "GROUP BY ROUND(freq,3) ORDER BY veces DESC, MAX(nivel) DESC LIMIT 8",
+            args).fetchall()
+        return {"barridos": barridos[0], "desde": barridos[1], "hasta": barridos[2],
+                "anomalias": anomalias, "bins_base": base[0],
+                "muestras_max": base[1],
+                "top": [{"freq": r[0], "veces": r[1], "nivel_max": r[2]} for r in top]}
+
+    def anomalias_recientes(self, banda=None, limite=50):
+        where = "WHERE banda=?" if banda else ""
+        args = ((banda,) if banda else ()) + (limite,)
+        rows = self.conn.execute(
+            f"SELECT fecha,banda,freq,nivel,snr,base_nivel,delta,tipo "
+            f"FROM anomalias {where} ORDER BY id DESC LIMIT ?", args).fetchall()
+        return [{"fecha": r[0], "banda": r[1], "freq": r[2], "nivel": r[3],
+                 "snr": r[4], "base_nivel": r[5], "delta": r[6], "tipo": r[7]}
+                for r in rows]
+
+    def ocupacion_por_hora(self, banda):
+        """Mapa de calor: {(hora, bin_freq): veces} desde los picos guardados."""
+        _lo, _hi, _mode, bin_khz = SCAN_BANDS[banda]
+        rows = self.conn.execute(
+            "SELECT CAST(strftime('%H', fecha) AS INTEGER), freq FROM picos "
+            "WHERE banda=?", (banda,)).fetchall()
+        heat = {}
+        for hora, freq in rows:
+            key = (hora, self.bin_freq(freq, bin_khz))
+            heat[key] = heat.get(key, 0) + 1
+        return heat
+
+    def borrar_banda(self, banda):
+        for table in ("barridos", "picos", "linea_base", "anomalias"):
+            self.conn.execute(f"DELETE FROM {table} WHERE banda=?", (banda,))
+        self.conn.commit()
+
+
+def historial_path(salida="capturas"):
+    return os.path.join(salida, "historial_rf.sqlite")
+
+
+# ----------------------------------------------------------------------------
 # Motor de automatización (Fases 0-2): recetas, CLI headless y systemd
 # ----------------------------------------------------------------------------
 
@@ -860,19 +1065,44 @@ class RecipeRunner:
                  f"{len(peaks)} pico(s) · tranquilo {quiet['freq']:.4f} MHz")
         for peak in peaks[:5]:
             self.log(f"  {peak['freq']:.4f} MHz · {peak['level']:.1f} dB · SNR {peak['snr']:.1f} dB")
+        if self.dry_run:
+            self.ctx["anomalias"] = []
+            self.log("[dry-run] historial no se guarda con datos sintéticos")
+        else:
+            anomalias = HistorialRF(historial_path(self.salida)).registrar_barrido(
+                self.ctx["banda"], points, floor, peaks, origen="receta")
+            self.ctx["anomalias"] = anomalias
+            for a in anomalias:
+                self.log(f"⚠ anomalía {a['tipo']}: {a['freq']:.4f} MHz "
+                         f"{a['nivel']:.1f} dB vs base {a['base_nivel']:.1f} dB "
+                         f"(Δ {a['delta']:+.1f} dB)")
+            if not anomalias:
+                self.log("historial guardado · sin anomalías vs línea base")
 
     def _step_seleccionar_escucha(self, step):
         peaks = self.ctx.get("picos") or []
         snr_min = float(step.get("snr_min_db", 10))
         chosen = next((p for p in peaks if p["snr"] >= snr_min), None)
         if not chosen:
-            raise RuntimeError(f"ningún pico supera SNR {snr_min:g} dB; "
-                               "revisa antena/ganancia o baja el umbral")
+            quiet = self.ctx.get("canal_tranquilo") or {"freq": self.ctx["freq"]}
+            self.ctx["freq"] = round(quiet["freq"], 4)
+            self.ctx["sin_picos"] = True
+            self.ctx["alertas"].append(
+                f"sin picos sobre SNR {snr_min:g} dB en {self.ctx['banda']}")
+            self.log(f"⚠ ningún pico supera SNR {snr_min:g} dB en "
+                     f"{self.ctx['banda']} (piso {self.ctx.get('piso_ruido', 0):.1f} dB); "
+                     "se selecciona el canal tranquilo y la escucha se omite. "
+                     "Revisa antena/ganancia o baja el umbral; en HF sin "
+                     "upconverter no habrá picos.")
+            return
         self.ctx["freq"] = round(chosen["freq"], 4)
         self.log(f"✓ escucha seleccionada: {chosen['freq']:.4f} MHz en "
                  f"{self.ctx['mode']} (SNR {chosen['snr']:.1f} dB)")
 
     def _step_escuchar(self, step):
+        if self.ctx.get("sin_picos"):
+            self.log("⚠ escucha omitida: no hubo pico que escuchar")
+            return
         seconds = int(step.get("segundos", 20))
         cmds = build_commands(self.ctx["freq"], self.ctx["mode"], self.ctx["gain"],
                               self.ctx["ppm"], self.ctx["offset"])
@@ -1004,6 +1234,7 @@ class RecipeRunner:
                   "gain": self.ctx["gain"], "piso_ruido": self.ctx.get("piso_ruido"),
                   "picos": self.ctx.get("picos", []),
                   "sensores": self.ctx.get("sensores", []),
+                  "anomalias": self.ctx.get("anomalias", []),
                   "alertas": self.ctx["alertas"]}
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -1097,6 +1328,34 @@ def self_test():
     assert build_speaker_sink(lambda t: False) is None
     assert waterfall_color(-70, -70) != waterfall_color(-35, -70)
     assert all(len(d) == 4 for d in speaker_dependencies(lambda t: True))
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = HistorialRF(os.path.join(tmp, "h.sqlite"))
+        banda = list(SCAN_BANDS)[0]
+        normal = [(433.05 + i * 0.01, -42.0 if i == 87 else -70.0)
+                  for i in range(175)]
+        floor, peaks, _q = find_peaks(normal)
+        for _ in range(3):
+            assert hist.registrar_barrido(banda, normal, floor, peaks) == []
+        raro = [(f, -40.0 if abs(f - 434.50) < 0.005 else v) for f, v in normal]
+        floor2, peaks2, _q = find_peaks(raro)
+        anomalias = hist.registrar_barrido(banda, raro, floor2, peaks2)
+        assert anomalias and anomalias[0]["tipo"] in ("salto", "nuevo"), anomalias
+        resumen = hist.resumen(banda)
+        assert resumen["barridos"] == 4 and resumen["anomalias"] >= 1
+        assert hist.ocupacion_por_hora(banda)
+    runner = RecipeRunner({"pasos": []}, dry_run=True)
+    runner.ctx.update({"picos": [], "canal_tranquilo": {"freq": 14.2},
+                       "banda": "HF 20 m (14.0-14.35)", "piso_ruido": -44.5})
+    runner._step_seleccionar_escucha({"snr_min_db": 10})
+    assert runner.ctx["sin_picos"] and runner.ctx["freq"] == 14.2
+    runner._step_escuchar({"segundos": 1})  # omite, no truena
+    assert classify_line("[10:00:00] $ rtl_power -f 433M") == "comando"
+    assert classify_line("[10:00:00] paso 1/4: escanear") == "paso"
+    assert classify_line("✓ receta terminada") == "ok"
+    assert classify_line("⚠ batería baja id 999") == "alerta"
+    assert classify_line("⚠ anomalía salto: 434.5 MHz") == "anomalia"
+    assert classify_line("✗ receta falló: dongle ocupado") == "error"
+    assert classify_line("[rtl_fm] rtl_fm -f 98.5M") == "comando"
     service, timer = systemd_units("vigilancia-433")
     assert "--auto vigilancia-433" in service and "OnCalendar" in timer
     print("self-test OK: ganancia discreta, antena 433.92, comandos FT8+upconverter, "
@@ -1119,8 +1378,9 @@ class PanelRF(tk.Tk if tk else object):
         super().__init__()
         self.title("Panel RF — 433/868/915 MHz · HF SSB/CW/FT8")
         self.configure(bg=BG)
-        self.geometry("1300x880")
-        self.minsize(1100, 760)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{min(1280, sw - 20)}x{min(820, sh - 70)}")
+        self.minsize(880, 540)
 
         cfg = {}
         try:
@@ -1157,6 +1417,9 @@ class PanelRF(tk.Tk if tk else object):
         self._live_stop = threading.Event()
         self._live_thread = None
         self._waterfall = []
+        self.guardar_historial_var = tk.BooleanVar(value=True)
+        self._anomalias = []
+        self._live_count = 0
         self.recipe_var = tk.StringVar(value=list(RECIPES)[0])
         self.dry_run_var = tk.BooleanVar(value=True)
         self.auto_status_var = tk.StringVar(value="Sin receta en curso.")
@@ -1211,14 +1474,16 @@ class PanelRF(tk.Tk if tk else object):
         outer_cal, tab_cal = self._scrollable_tab()
         outer_scan, tab_scan = self._scrollable_tab()
         outer_auto, tab_auto = self._scrollable_tab()
+        outer_hist, tab_hist = self._scrollable_tab()
         self.notebook.add(outer_panel, text="  Panel RF  ")
         self.notebook.add(outer_filter, text="  Filtro rtl_433: un sensor  ")
         self.notebook.add(outer_cal, text="  Calibrar ganancia / ruido  ")
         self.notebook.add(outer_scan, text="  Escaneo y escucha  ")
         self.notebook.add(outer_auto, text="  Automatización  ")
+        self.notebook.add(outer_hist, text="  Historial  ")
         self._tab_filter = tab_filter
 
-        self.canvas = tk.Canvas(tab_panel, height=80, bg=PANEL, highlightthickness=1,
+        self.canvas = tk.Canvas(tab_panel, height=62, bg=PANEL, highlightthickness=1,
                                 highlightbackground="#1d3a44")
         self.canvas.pack(fill="x", pady=6)
         self.canvas.bind("<Configure>", lambda _e: self._draw_map())
@@ -1239,6 +1504,7 @@ class PanelRF(tk.Tk if tk else object):
         self._build_calibration(tab_cal)
         self._build_scan(tab_scan)
         self._build_auto(tab_auto)
+        self._build_historial(tab_hist)
 
     def _build_presets(self, main):
         frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -1364,7 +1630,7 @@ class PanelRF(tk.Tk if tk else object):
         inner.bind("<Configure>",
                    lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>",
-                    lambda e: canvas.itemconfig(window, width=max(e.width, 1220)))
+                    lambda e: canvas.itemconfig(window, width=max(e.width, 920)))
 
         def wheel(event, delta):
             if isinstance(event.widget, (tk.Text, tk.Listbox)):
@@ -1401,13 +1667,36 @@ class PanelRF(tk.Tk if tk else object):
         widget.pack(side="left", fill="both", expand=True)
         return widget
 
+    def _color_tags(self, widget):
+        for tag, color in MONITOR_COLORS.items():
+            widget.tag_configure(tag, foreground=color,
+                                 font=("DejaVu Sans Mono", 10, "bold")
+                                 if tag in ("comando", "paso", "titulo", "error")
+                                 else ("DejaVu Sans Mono", 10))
+
+    def _set_text(self, widget, text):
+        """Llena un monitor coloreando cada línea por su tipo."""
+        self._color_tags(widget)
+        widget.delete("1.0", "end")
+        for line in text.splitlines():
+            widget.insert("end", line + "\n", classify_line(line))
+
+    @staticmethod
+    def _peak_color(snr):
+        return "#ff2d96" if snr >= 25 else "#f5b041" if snr >= 18 else \
+            "#19e3c2" if snr >= 12 else "#9fe8d8"
+
+    def _append_colored(self, widget, line):
+        self._color_tags(widget)
+        widget.insert("end", line + "\n", classify_line(line))
+
     def _build_results(self, main):
         frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
         frame.grid(row=0, column=2, sticky="nsew")
         self._label(frame, "RECOMENDACIÓN", fg=TEAL, font=("DejaVu Sans", 11, "bold")).pack(
             anchor="w", padx=12, pady=(10, 4))
         self.result = self._with_scrollbar(
-            frame, lambda c: tk.Text(c, width=58, height=20, bg=PANEL, fg=TEXT,
+            frame, lambda c: tk.Text(c, width=58, height=14, bg=PANEL, fg=TEXT,
                                      relief="flat", wrap="word",
                                      font=("DejaVu Sans Mono", 10), padx=12, pady=4),
             fill="both", expand=True, padx=4, pady=(0, 8))
@@ -1443,7 +1732,7 @@ class PanelRF(tk.Tk if tk else object):
                     "id/channel aceptan listas (12345,67890 y 1,2) y separan tus unidades "
                     "entre varias del mismo modelo. Usa la frecuencia y ganancia del Panel RF.",
                     fg=MUTED, font=("DejaVu Sans", 10), justify="left",
-                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+                    wraplength=900).pack(anchor="w", padx=14, pady=(0, 10))
 
         grid = tk.Frame(frame, bg=PANEL)
         grid.pack(fill="x", padx=14)
@@ -1481,7 +1770,7 @@ class PanelRF(tk.Tk if tk else object):
                       command=lambda k=key: self._copy_filter(k)).pack(side="right", padx=3)
 
         self.filter_text = self._with_scrollbar(
-            frame, lambda c: tk.Text(c, height=16, width=118, bg="#050c0f", fg="#9fe8d8",
+            frame, lambda c: tk.Text(c, height=11, width=104, bg="#050c0f", fg="#9fe8d8",
                                      relief="flat", wrap="word",
                                      font=("DejaVu Sans Mono", 10), padx=12, pady=8),
             fill="both", expand=True, padx=10, pady=(4, 12))
@@ -1496,8 +1785,7 @@ class PanelRF(tk.Tk if tk else object):
                                        self.channel_var.get(), self.broker_var.get())
         except ValueError as exc:
             self.filter_text.configure(state="normal")
-            self.filter_text.delete("1.0", "end")
-            self.filter_text.insert("1.0", f"⚠ {exc}")
+            self._set_text(self.filter_text, f"✗ {exc}")
             self.filter_text.configure(state="disabled")
             self._filter_cmds = {}
             return
@@ -1514,8 +1802,7 @@ class PanelRF(tk.Tk if tk else object):
                 f"[3 · resumen] {cmds['resumen']}\n\n"
                 f"[4 · filtrado · {self.output_var.get()}] {cmds['filtrado']}\n{warn}")
         self.filter_text.configure(state="normal")
-        self.filter_text.delete("1.0", "end")
-        self.filter_text.insert("1.0", text)
+        self._set_text(self.filter_text, text)
         self.filter_text.configure(state="disabled")
 
     def _copy_filter(self, key):
@@ -1541,10 +1828,10 @@ class PanelRF(tk.Tk if tk else object):
                     "3) Mide fino con integración/recorte y confirma con rtl_433 -M level "
                     "(rssi/snr/noise por paquete). Usa frecuencia, ganancia y entorno del Panel RF.",
                     fg=MUTED, font=("DejaVu Sans", 10), justify="left",
-                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 8))
+                    wraplength=900).pack(anchor="w", padx=14, pady=(0, 8))
         self._label(frame, "Pasos de tu R828D (dB): " +
                     " ".join(f"{g:g}" for g in VALID_GAINS),
-                    fg=AMBER, font=("DejaVu Sans Mono", 9), wraplength=1180,
+                    fg=AMBER, font=("DejaVu Sans Mono", 9), wraplength=900,
                     justify="left").pack(anchor="w", padx=14, pady=(0, 8))
 
         row = tk.Frame(frame, bg=PANEL)
@@ -1567,7 +1854,7 @@ class PanelRF(tk.Tk if tk else object):
                       command=lambda k=key: self._copy_cal(k)).pack(side="left", padx=(0, 6))
 
         self.cal_text = self._with_scrollbar(
-            frame, lambda c: tk.Text(c, height=18, width=118, bg="#050c0f", fg="#9fe8d8",
+            frame, lambda c: tk.Text(c, height=12, width=104, bg="#050c0f", fg="#9fe8d8",
                                      relief="flat", wrap="word",
                                      font=("DejaVu Sans Mono", 10), padx=12, pady=8),
             fill="both", expand=True, padx=10, pady=(4, 12))
@@ -1599,8 +1886,7 @@ class PanelRF(tk.Tk if tk else object):
                 f"[3b · nivel por paquete rtl_433] {cmds['nivel_433']}\n\n"
                 f"CONSEJO: {advice}")
         self.cal_text.configure(state="normal")
-        self.cal_text.delete("1.0", "end")
-        self.cal_text.insert("1.0", text)
+        self._set_text(self.cal_text, text)
         self.cal_text.configure(state="disabled")
 
     def _copy_cal(self, key):
@@ -1625,7 +1911,7 @@ class PanelRF(tk.Tk if tk else object):
                     "lo escucha en vivo aquí mismo; doble clic en el espectro escucha directo. "
                     "También puedes cargar un CSV de rtl_power ya guardado.",
                     fg=MUTED, font=("DejaVu Sans", 10), justify="left",
-                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+                    wraplength=900).pack(anchor="w", padx=14, pady=(0, 10))
 
         row = tk.Frame(frame, bg=PANEL)
         row.pack(fill="x", padx=14, pady=(0, 4))
@@ -1634,40 +1920,43 @@ class PanelRF(tk.Tk if tk else object):
                                 values=list(SCAN_BANDS), width=28)
         band_box.pack(side="left", padx=8)
         band_box.bind("<<ComboboxSelected>>", lambda _e: self._update_scan())
-        self._label(row, "Umbral sobre el piso (dB):").pack(side="left", padx=(10, 0))
+        tk.Checkbutton(row, text="Guardar historial", variable=self.guardar_historial_var,
+                       bg=PANEL, fg=TEXT, selectcolor=PANEL2, activebackground=PANEL,
+                       activeforeground=TEAL).pack(side="left", padx=(10, 0))
+        self._label(row, "Umbral (dB):").pack(side="left", padx=(6, 0))
         thr = tk.Entry(row, textvariable=self.scan_threshold_var, width=6, bg=PANEL2,
                        fg=TEAL, insertbackground=TEAL, relief="flat",
                        font=("DejaVu Sans Mono", 11))
         thr.pack(side="left", padx=6)
-        for text, cmd in (("▶ Escanear ahora", self._run_scan),
+        for text, cmd in (("▶ Escanear", self._run_scan),
                           ("🔴 Tiempo real", self._start_live),
                           ("■ Parar vivo", self._stop_live),
                           ("Cargar CSV…", self._load_scan_csv),
-                          ("Copiar escaneo", lambda: self._copy_scan("comando"))):
+                          ("Copiar", lambda: self._copy_scan("comando"))):
             tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550", command=cmd).pack(side="left", padx=3)
 
         self._label(frame, "", textvariable=self.scan_status_var, fg=AMBER,
-                    font=("DejaVu Sans", 10), wraplength=1180, justify="left").pack(
+                    font=("DejaVu Sans", 10), wraplength=900, justify="left").pack(
             anchor="w", padx=14, pady=(4, 4))
         self.scan_cmd_label = self._label(frame, "", fg=MUTED,
-                                          font=("DejaVu Sans Mono", 9), wraplength=1180,
+                                          font=("DejaVu Sans Mono", 9), wraplength=900,
                                           justify="left")
         self.scan_cmd_label.pack(anchor="w", padx=14, pady=(0, 6))
 
-        self.spectrum = tk.Canvas(frame, height=210, bg="#050c0f",
+        self.spectrum = tk.Canvas(frame, height=148, bg="#050c0f",
                                   highlightthickness=1, highlightbackground="#1d3a44")
         self.spectrum.pack(fill="x", padx=10, pady=(0, 6))
         self.spectrum.bind("<Button-1>", self._spectrum_click)
         self.spectrum.bind("<Double-Button-1>",
                            lambda e: (self._spectrum_click(e), self._listen_selected()))
         self.spectrum.bind("<Configure>", lambda _e: self._draw_spectrum())
-        self.waterfall = tk.Canvas(frame, height=96, bg="#050c0f",
+        self.waterfall = tk.Canvas(frame, height=68, bg="#050c0f",
                                    highlightthickness=1, highlightbackground="#1d3a44")
         self.waterfall.pack(fill="x", padx=10, pady=(0, 6))
         self.waterfall.bind("<Configure>", lambda _e: self._draw_waterfall())
         self.peak_list = self._with_scrollbar(
-            frame, lambda c: tk.Listbox(c, height=5, bg="#050c0f", fg="#9fe8d8",
+            frame, lambda c: tk.Listbox(c, height=4, bg="#050c0f", fg="#9fe8d8",
                                         selectbackground="#14333b",
                                         selectforeground=TEAL, relief="flat",
                                         font=("DejaVu Sans Mono", 11),
@@ -1677,8 +1966,8 @@ class PanelRF(tk.Tk if tk else object):
 
         row = tk.Frame(frame, bg=PANEL)
         row.pack(fill="x", padx=14, pady=(0, 6))
-        for text, cmd in (("▶ Escuchar seleccionada", self._listen_selected),
-                          ("■ Parar escucha", self._stop_listen),
+        for text, cmd in (("▶ Escuchar", self._listen_selected),
+                          ("■ Parar", self._stop_listen),
                           ("Usar frecuencia seleccionada", self._use_peak),
                           ("Copiar comando de escucha", lambda: self._copy_scan("escucha")),
                           ("▶ Escucha en terminal", self._launch_listen)):
@@ -1690,8 +1979,8 @@ class PanelRF(tk.Tk if tk else object):
                  font=("DejaVu Sans Mono", 11)).pack(side="left", padx=6)
         row = tk.Frame(frame, bg=PANEL)
         row.pack(fill="x", padx=14, pady=(0, 12))
-        for text, cmd in (("🔊 Dependencias bocinas", self._speaker_deps),
-                          ("🔔 Probar bocinas", self._test_speakers)):
+        for text, cmd in (("🔊 Bocinas", self._speaker_deps),
+                          ("🔔 Probar", self._test_speakers)):
             tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550", command=cmd).pack(side="left", padx=(0, 6))
         self._peaks = []
@@ -1742,12 +2031,20 @@ class PanelRF(tk.Tk if tk else object):
             self.peak_list.insert(
                 "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
                        f"SNR {peak['snr']:5.1f} dB   escucha en {band[2]}")
+            self.peak_list.itemconfig("end", foreground=self._peak_color(peak["snr"]))
         if peaks:
             self.peak_list.selection_set(0)
+        nota = ""
+        if self.guardar_historial_var.get():
+            self._anomalias = self._historial().registrar_barrido(
+                self.scan_band_var.get(), points, floor, peaks, origen=origin)
+            nota = (f" · ⚠ {len(self._anomalias)} anomalía(s) vs línea base"
+                    if self._anomalias else " · historial guardado, sin anomalías")
+            self._draw_spectrum()
         self.scan_status_var.set(
             f"{origin}: {len(points)} bins · piso de ruido {floor:.1f} dB · "
             f"{len(peaks)} pico(s) sobre +{threshold:g} dB · canal más tranquilo "
-            f"{quiet['freq']:.4f} MHz ({quiet['level']:.1f} dB). "
+            f"{quiet['freq']:.4f} MHz ({quiet['level']:.1f} dB){nota}. "
             "Clic en el espectro para seleccionar; ▶ Escuchar seleccionada para oírla.")
 
     def _load_scan_csv(self):
@@ -1903,6 +2200,11 @@ class PanelRF(tk.Tk if tk else object):
             canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=AMBER, outline="")
             canvas.create_text(x, y - 12, fill=AMBER, font=("DejaVu Sans Mono", 9),
                                text=f"{peak['freq']:.4f}")
+        for a in getattr(self, "_anomalias", []):  # anomalías vs línea base
+            x = x_of(a["freq"])
+            canvas.create_line(x, y0, x, y1, fill="#ff2d96", dash=(3, 3))
+            canvas.create_text(x, y1 - 10, fill="#ff2d96",
+                               font=("DejaVu Sans", 10, "bold"), text="⚠")
         if self._scan_selected:  # selección actual
             sel = self._scan_selected
             x = x_of(sel["freq"])
@@ -2021,6 +2323,7 @@ class PanelRF(tk.Tk if tk else object):
             self.peak_list.insert(
                 "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
                        f"SNR {peak['snr']:5.1f} dB   escucha en {ctx['mode']}")
+            self.peak_list.itemconfig("end", foreground=self._peak_color(peak["snr"]))
         self.scan_status_var.set(
             f"Escaneo de la receta {ctx.get('receta')}: piso "
             f"{self._scan_floor:.1f} dB · {len(self._peaks)} pico(s). "
@@ -2041,6 +2344,9 @@ class PanelRF(tk.Tk if tk else object):
         self._stop_listen()
         self._live_stop.clear()
         self._waterfall = []
+        self.guardar_historial_var = tk.BooleanVar(value=True)
+        self._anomalias = []
+        self._live_count = 0
         band_label = self.scan_band_var.get()
         _freq, _mode, gain, _env, ppm, offset = self._values()
         lo, hi, _m, bin_khz = SCAN_BANDS[band_label]
@@ -2111,11 +2417,17 @@ class PanelRF(tk.Tk if tk else object):
             self.peak_list.insert(
                 "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
                        f"SNR {peak['snr']:5.1f} dB   escucha en {band[2]}")
+            self.peak_list.itemconfig("end", foreground=self._peak_color(peak["snr"]))
         top = f" · pico {peaks[0]['freq']:.4f} MHz SNR {peaks[0]['snr']:.1f} dB" \
             if peaks else ""
+        self._live_count += 1
+        if self.guardar_historial_var.get() and self._live_count % 10 == 1:
+            self._anomalias = self._historial().registrar_barrido(
+                band_label, points, floor, peaks, origen="tiempo-real")
+        nota = f" · ⚠ {len(self._anomalias)} anomalía(s)" if self._anomalias else ""
         self.scan_status_var.set(
             f"🔴 En vivo {band_label} · {time.strftime('%H:%M:%S')} · piso "
-            f"{floor:.1f} dB · {len(peaks)} pico(s){top}")
+            f"{floor:.1f} dB · {len(peaks)} pico(s){top}{nota}")
         self._draw_spectrum()
         self._draw_waterfall()
 
@@ -2182,6 +2494,158 @@ class PanelRF(tk.Tk if tk else object):
             self.scan_status_var.set(
                 "Sin play ni speaker-test: pulsa «🔊 Dependencias bocinas».")
 
+    # -- historial y anomalías ---------------------------------------------------
+    def _historial(self):
+        salida = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capturas")
+        return HistorialRF(historial_path(salida))
+
+    def _build_historial(self, parent):
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, pady=6)
+        self._label(frame, "HISTORIAL Y ANOMALÍAS VS LÍNEA BASE", fg=TEAL,
+                    font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(frame,
+                    "Cada escaneo y cada 10 barridos en vivo se guardan en "
+                    "capturas/historial_rf.sqlite. La línea base aprende el nivel típico "
+                    "por bin (desde 3 muestras juzga): ⚠ salto = un emisor subió ≥12 dB "
+                    "sobre su base, nuevo = pico fuerte donde no había nada, "
+                    "desapareció = un emisor fuerte de la base ya no está. "
+                    "Las anomalías se marcan en el espectro de Escaneo y escucha.",
+                    fg=MUTED, font=("DejaVu Sans", 10), justify="left",
+                    wraplength=900).pack(anchor="w", padx=14, pady=(0, 10))
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 6))
+        self._label(row, "Banda:").pack(side="left")
+        ttk.Combobox(row, textvariable=self.scan_band_var, state="readonly",
+                     values=list(SCAN_BANDS), width=28).pack(side="left", padx=8)
+        for text, cmd in (("↻ Actualizar historial", self._refresh_historial),
+                          ("🗑 Borrar historial de la banda", self._clear_historial)):
+            tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550", command=cmd).pack(side="left", padx=3)
+        self.hist_status_var = tk.StringVar(value="Sin actualizar todavía.")
+        self._label(frame, "", textvariable=self.hist_status_var, fg=AMBER,
+                    font=("DejaVu Sans", 10), wraplength=900, justify="left").pack(
+            anchor="w", padx=14, pady=(0, 4))
+        self._label(frame, "OCUPACIÓN POR HORA (picos guardados: hora × frecuencia)",
+                    fg=MAGENTA, font=("DejaVu Sans", 10, "bold")).pack(
+            anchor="w", padx=14, pady=(4, 2))
+        self.heatmap = tk.Canvas(frame, height=140, bg="#050c0f",
+                                 highlightthickness=1, highlightbackground="#1d3a44")
+        self.heatmap.pack(fill="x", padx=10, pady=(0, 6))
+        self.heatmap.bind("<Configure>", lambda _e: self._draw_heatmap())
+        self._label(frame, "ANOMALÍAS RECIENTES", fg=MAGENTA,
+                    font=("DejaVu Sans", 10, "bold")).pack(anchor="w", padx=14, pady=(4, 2))
+        self.anomalia_list = self._with_scrollbar(
+            frame, lambda c: tk.Listbox(c, height=5, bg="#050c0f", fg="#ffb3d9",
+                                        selectbackground="#14333b",
+                                        selectforeground=MAGENTA, relief="flat",
+                                        font=("DejaVu Sans Mono", 10),
+                                        activestyle="none"),
+            fill="both", expand=True, padx=10, pady=(0, 6))
+        self.anomalia_list.bind("<Double-Button-1>", self._use_anomalia)
+        self.hist_text = self._with_scrollbar(
+            frame, lambda c: tk.Text(c, height=5, width=104, bg="#050c0f", fg="#9fe8d8",
+                                     relief="flat", wrap="word",
+                                     font=("DejaVu Sans Mono", 10), padx=12, pady=8),
+            fill="x", padx=10, pady=(0, 12))
+        self._hist_anomalias = []
+        self._refresh_historial()
+
+    def _refresh_historial(self):
+        if not hasattr(self, "hist_status_var"):
+            return
+        banda = self.scan_band_var.get()
+        hist = self._historial()
+        resumen = hist.resumen(banda)
+        self._hist_anomalias = hist.anomalias_recientes(banda, 50)
+        self._anomalias = self._hist_anomalias[:20]
+        self.hist_status_var.set(
+            f"{banda}: {resumen['barridos']} barrido(s) guardado(s) · línea base "
+            f"{resumen['bins_base']} bins (hasta {resumen['muestras_max']} muestras) · "
+            f"{resumen['anomalias']} anomalía(s) en total. "
+            + ("La base aún aprende: hacen falta 3 barridos para juzgar."
+               if resumen["muestras_max"] < 3 else
+               "Doble clic en una anomalía para sintonizarla."))
+        self.anomalia_list.delete(0, "end")
+        for a in self._hist_anomalias:
+            self.anomalia_list.insert(
+                "end", f"⚠ {a['fecha']}  {a['tipo']:11s} {a['freq']:10.4f} MHz  "
+                       f"{a['nivel']:6.1f} dB  vs base {a['base_nivel']:6.1f} dB  "
+                       f"Δ {a['delta']:+6.1f} dB  SNR {a['snr']:.1f}")
+            self.anomalia_list.itemconfig(
+                "end", foreground={"salto": "#ff2d96", "nuevo": "#f5b041",
+                                   "desaparecio": "#ff2d6b"}.get(a["tipo"], "#ff7ac3"))
+        lines = [f"Historial {banda}: {resumen['desde']} → {resumen['hasta']}",
+                 "Frecuencias más vistas:"]
+        for top in resumen["top"]:
+            lines.append(f"  {top['freq']:.4f} MHz · x{top['veces']} · "
+                         f"máx {top['nivel_max']:.1f} dB")
+        if not resumen["top"]:
+            lines.append("  (sin picos todavía: escanea con «Guardar historial» activo)")
+        self.hist_text.configure(state="normal")
+        self._set_text(self.hist_text, "\n".join(lines))
+        self.hist_text.configure(state="disabled")
+        self._draw_heatmap()
+        self._draw_spectrum()
+
+    def _draw_heatmap(self):
+        if not hasattr(self, "heatmap"):
+            return
+        canvas = self.heatmap
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 400)
+        height = max(canvas.winfo_height(), 100)
+        banda = self.scan_band_var.get()
+        heat = self._historial().ocupacion_por_hora(banda)
+        lo, hi, _mode, _bin = SCAN_BANDS[banda]
+        x0, x1, y0, y1 = 46, width - 16, 14, height - 30
+        for hora in range(24):
+            y = y0 + (y1 - y0) * hora / 24
+            if hora % 3 == 0:
+                canvas.create_text(x0 - 6, y + 4, anchor="e", fill=MUTED,
+                                   font=("DejaVu Sans Mono", 9), text=f"{hora:02d}h")
+            canvas.create_line(x0, y, x1, y, fill="#0d242e")
+        for i in range(6):
+            freq = lo + (hi - lo) * i / 5
+            x = x0 + (x1 - x0) * i / 5
+            canvas.create_text(x, y1 + 14, fill=MUTED,
+                               font=("DejaVu Sans Mono", 9),
+                               text=f"{freq:.3f}" if hi - lo < 5 else f"{freq:.1f}")
+        if not heat:
+            canvas.create_text(width / 2, height / 2, fill=MUTED,
+                               font=("DejaVu Sans", 11),
+                               text="Sin picos guardados en esta banda todavía")
+            return
+        max_veces = max(heat.values())
+        cell_h = (y1 - y0) / 24
+        for (hora, freq), veces in heat.items():
+            x = x0 + (freq - lo) / (hi - lo) * (x1 - x0)
+            y = y0 + (y1 - y0) * hora / 24
+            intensidad = -70 + 35 * (veces / max_veces)
+            canvas.create_rectangle(x - 3, y, x + 3, y + cell_h,
+                                    fill=waterfall_color(intensidad, -70),
+                                    outline="")
+
+    def _use_anomalia(self, _event=None):
+        sel = self.anomalia_list.curselection()
+        if not sel or sel[0] >= len(self._hist_anomalias):
+            return
+        a = self._hist_anomalias[sel[0]]
+        mode = SCAN_BANDS[self.scan_band_var.get()][2]
+        self._preset(round(a["freq"], 4), mode,
+                     f"Anomalía {a['tipo']} del {a['fecha']}: Δ {a['delta']:+.1f} dB.")
+        self.notebook.select(0)
+
+    def _clear_historial(self):
+        banda = self.scan_band_var.get()
+        if not messagebox.askyesno(
+                "Borrar historial",
+                f"¿Borrar barridos, línea base y anomalías de {banda}?"):
+            return
+        self._historial().borrar_banda(banda)
+        self._anomalias = []
+        self._refresh_historial()
+
     def _build_auto(self, parent):
         """Pestaña Automatización (Fase 1): recetas con log, paro y dry-run."""
         frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
@@ -2195,7 +2659,7 @@ class PanelRF(tk.Tk if tk else object):
                     "Dry-run usa datos sintéticos sin tocar el dongle. "
                     "Sin ventana: python3 panel/panel_rf_tkinter.py --auto <receta> [--dry-run]",
                     fg=MUTED, font=("DejaVu Sans", 10), justify="left",
-                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+                    wraplength=900).pack(anchor="w", padx=14, pady=(0, 10))
         row = tk.Frame(frame, bg=PANEL)
         row.pack(fill="x", padx=14, pady=(0, 4))
         self._label(row, "Receta:").pack(side="left")
@@ -2214,13 +2678,17 @@ class PanelRF(tk.Tk if tk else object):
                   activebackground="#1a4550", command=self._copy_auto_cli).pack(side="left", padx=3)
         tk.Button(row, text="📈 Ver escaneo / escuchar", bg="#14333b", fg=TEAL, relief="flat",
                   activebackground="#1a4550", command=self._view_recipe_scan).pack(side="left", padx=3)
+        self._label(frame,
+                    "Colores del monitor:  comando ejecutado · paso en curso · "
+                    "✓ realizado · ⚠ alerta · anomalía · ✗ error",
+                    fg=MUTED, font=("DejaVu Sans", 9)).pack(anchor="w", padx=14, pady=(0, 2))
         self.auto_desc = self._label(frame, "", fg=AMBER, font=("DejaVu Sans", 10),
-                                     wraplength=1180, justify="left")
+                                     wraplength=900, justify="left")
         self.auto_desc.pack(anchor="w", padx=14, pady=(4, 2))
         self._label(frame, "", textvariable=self.auto_status_var, fg=MUTED,
                     font=("DejaVu Sans", 10)).pack(anchor="w", padx=14, pady=(0, 4))
         self.auto_log = self._with_scrollbar(
-            frame, lambda c: tk.Text(c, height=20, width=118, bg="#050c0f", fg="#9fe8d8",
+            frame, lambda c: tk.Text(c, height=13, width=104, bg="#050c0f", fg="#9fe8d8",
                                      relief="flat", wrap="word",
                                      font=("DejaVu Sans Mono", 10), padx=12, pady=8),
             fill="both", expand=True, padx=10, pady=(0, 12))
@@ -2243,6 +2711,7 @@ class PanelRF(tk.Tk if tk else object):
                 "broker": self.broker_var.get()}
 
     def _run_recipe(self):
+        self._stop_live()
         if self._runner is not None:
             self.auto_status_var.set("Ya hay una receta en curso; párala primero.")
             return
@@ -2269,7 +2738,7 @@ class PanelRF(tk.Tk if tk else object):
 
     def _drain_auto_log(self):
         while self._auto_queue:
-            self.auto_log.insert("end", self._auto_queue.pop(0) + "\n")
+            self._append_colored(self.auto_log, self._auto_queue.pop(0))
             self.auto_log.see("end")
 
     def _view_recipe_scan(self):
@@ -2394,15 +2863,14 @@ class PanelRF(tk.Tk if tk else object):
         text = recommendation(freq, mode, gain, env, ppm, offset,
                               noise=opt(self.noise_var), peak=opt(self.peak_var))
         self.result.configure(state="normal")
-        self.result.delete("1.0", "end")
-        self.result.insert("1.0", text)
+        self._set_text(self.result, text)
         self.result.configure(state="disabled")
 
         cmds = build_commands(freq, mode, gain, ppm, offset)
         self._cmds = cmds
         self.commands.configure(state="normal")
-        self.commands.delete("1.0", "end")
-        self.commands.insert("1.0", "\n".join(f"[{k}] {v}" for k, v in cmds.items()))
+        self._set_text(self.commands,
+                       "\n".join(f"[{k}] {v}" for k, v in cmds.items()))
         self.commands.configure(state="disabled")
         self._draw_map()
         self._update_filter()
@@ -2448,6 +2916,22 @@ def cli_auto(argv):
         return argv[argv.index(name) + 1] if name in argv and \
             argv.index(name) + 1 < len(argv) else default
 
+    if "--historial" in argv:
+        banda = opt("--historial")
+        if banda and banda.startswith("--"):
+            banda = None
+        hist = HistorialRF(historial_path(opt("--salida", "capturas")))
+        resumen = hist.resumen(banda)
+        print(f"Historial {banda or 'todas las bandas'}: {resumen['barridos']} barrido(s) "
+              f"({resumen['desde']} → {resumen['hasta']}) · línea base "
+              f"{resumen['bins_base']} bins, hasta {resumen['muestras_max']} muestras · "
+              f"{resumen['anomalias']} anomalía(s)")
+        for top in resumen["top"]:
+            print(f"  {top['freq']:.4f} MHz · x{top['veces']} · máx {top['nivel_max']:.1f} dB")
+        for a in hist.anomalias_recientes(banda, 20):
+            print(f"⚠ {a['fecha']} {a['tipo']} {a['freq']:.4f} MHz {a['nivel']:.1f} dB "
+                  f"vs base {a['base_nivel']:.1f} dB (Δ {a['delta']:+.1f})")
+        return 0
     if "--auto-lista" in argv:
         for name, recipe in RECIPES.items():
             print(f"{name:26s} {recipe['descripcion']}")
