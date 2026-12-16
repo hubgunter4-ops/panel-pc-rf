@@ -608,6 +608,47 @@ def classify_line(line):
     return "info"
 
 
+DONGLE_HOLDERS = ("rtl_tcp", "gqrx", "sdrangel", "dump1090", "rtl_power",
+                  "rtl_fm", "rtl_433", "rtl_sdr")
+
+
+def parse_pgrep(text):
+    """Salida de `pgrep -a` -> [{pid, nombre, comando}]."""
+    holders = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        comando = parts[1]
+        nombre = os.path.basename(comando.split()[0])
+        if nombre in DONGLE_HOLDERS and int(parts[0]) != os.getpid():
+            holders.append({"pid": int(parts[0]), "nombre": nombre,
+                            "comando": comando})
+    return holders
+
+
+def dongle_holders():
+    """Procesos ajenos que tienen abierto el dongle RTL."""
+    try:
+        out = subprocess.run(["pgrep", "-a", "-x", "|".join(DONGLE_HOLDERS)],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_pgrep(out.stdout)
+
+
+def liberar_dongle(holders=None):
+    """SIGTERM a los procesos que ocupan el dongle. Devuelve los cerrados."""
+    cerrados = []
+    for holder in holders if holders is not None else dongle_holders():
+        try:
+            os.kill(holder["pid"], 15)
+            cerrados.append(holder)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return cerrados
+
+
 class HistorialRF:
     """Guarda barridos y picos, aprende la línea base por banda/bin y marca
     anomalías: salto de nivel vs base, emisor nuevo fuerte y emisor que
@@ -1112,13 +1153,47 @@ class RecipeRunner:
         if self.dry_run:
             self.log(f"[dry-run] escucharía {seconds}s: {cmd}")
             return
-        self._require("rtl_fm")
-        _m, rtl_mode, sample, _n = MODES[self.ctx["mode"]]
-        tuned = self.ctx["freq"] + (self.ctx["offset"] if self.ctx["freq"] < 30 else 0)
-        argv = ["rtl_fm", "-f", f"{tuned:.6f}M", "-M", rtl_mode, "-s", str(sample),
-                "-g", f"{nearest_gain(self.ctx['gain']):.1f}",
-                "-p", f"{self.ctx['ppm']:.0f}"]
+        argv = build_listen_argv(self.ctx["freq"], self.ctx["mode"],
+                                 self.ctx["gain"], self.ctx["ppm"],
+                                 self.ctx["offset"])
+        self._require(argv[0])
         self.log(f"escuchando {seconds}s: {' '.join(argv)}")
+        if argv[0] == "rtl_433":
+            # ISM AM: decodificar sensores, no audio AM por bocinas.
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True,
+                                    start_new_session=True)
+            out = ""
+            deadline = time.time() + seconds
+            try:
+                while True:
+                    if self.stop_event.is_set():
+                        raise InterruptedError("paro pedido por el usuario")
+                    try:
+                        out, _ = proc.communicate(
+                            timeout=max(0.1, min(0.5, deadline - time.time())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.time() >= deadline:
+                            os.killpg(proc.pid, 15)
+                            out, _ = proc.communicate(timeout=5)
+                            break
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, 15)
+            mensajes = [ln.strip() for ln in (out or "").splitlines()
+                        if ln.strip()]
+            self.ctx["mensajes_escucha"] = mensajes
+            for ln in mensajes[:20]:
+                self.log(f"  rtl_433: {ln[:200]}")
+            if mensajes:
+                self.log(f"✓ escucha terminada: {len(mensajes)} mensaje(s) "
+                         "decodificado(s)")
+            else:
+                self.log("⚠ escucha terminada sin mensajes decodificados: "
+                         "el pico puede ser intermitente o no ser un sensor "
+                         "rtl_433; prueba descubrimiento-filtro 60 s")
+            return
         source = subprocess.Popen(argv, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, start_new_session=True)
         sink = None
@@ -1247,6 +1322,15 @@ class RecipeRunner:
         needs_hw = any(s["accion"] in HARDWARE_ACTIONS for s in recipe["pasos"])
         self.log(f"▶ receta {self.ctx['receta']}"
                  + (" [dry-run, datos sintéticos]" if self.dry_run else ""))
+        if needs_hw and not self.dry_run:
+            holders = dongle_holders()
+            if holders:
+                detalle = ", ".join(f"{h['nombre']} (PID {h['pid']})"
+                                     for h in holders)
+                self.log(f"✗ dongle ocupado por {detalle}; ciérralos o usa "
+                         "«🔓 Liberar dongle» y reintenta")
+                return {"ok": False, "error": "dongle ocupado",
+                        "contexto": self.ctx}
         if needs_hw and not self.dry_run and not self._acquire_lock():
             self.log("✗ dongle ocupado por otra tarea del panel; receta abortada")
             return {"ok": False, "error": "dongle ocupado", "contexto": self.ctx}
@@ -1349,6 +1433,14 @@ def self_test():
     runner._step_seleccionar_escucha({"snr_min_db": 10})
     assert runner.ctx["sin_picos"] and runner.ctx["freq"] == 14.2
     runner._step_escuchar({"segundos": 1})  # omite, no truena
+    runner433 = RecipeRunner({"pasos": []}, dry_run=True)
+    runner433.ctx.update({"freq": 433.92, "mode": "AM"})
+    runner433._step_escuchar({"segundos": 1})
+    assert runner433.ctx["comando_escucha"].startswith("rtl_433"), \
+        runner433.ctx["comando_escucha"]
+    holders = parse_pgrep("1234 rtl_tcp -a 127.0.0.1\n5678 /usr/bin/gqrx\n"
+                          "9999 python3 panel.py\n")
+    assert [h["nombre"] for h in holders] == ["rtl_tcp", "gqrx"]
     assert classify_line("[10:00:00] $ rtl_power -f 433M") == "comando"
     assert classify_line("[10:00:00] paso 1/4: escanear") == "paso"
     assert classify_line("✓ receta terminada") == "ok"
@@ -1932,6 +2024,7 @@ class PanelRF(tk.Tk if tk else object):
                           ("🔴 Tiempo real", self._start_live),
                           ("■ Parar vivo", self._stop_live),
                           ("Cargar CSV…", self._load_scan_csv),
+                          ("🔓 Liberar dongle", self._liberar_dongle),
                           ("Copiar", lambda: self._copy_scan("comando"))):
             tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
                       activebackground="#1a4550", command=cmd).pack(side="left", padx=3)
@@ -2674,6 +2767,9 @@ class PanelRF(tk.Tk if tk else object):
                   activebackground="#1a4550", command=self._run_recipe).pack(side="left", padx=3)
         tk.Button(row, text="■ Parar", bg="#3b1428", fg=MAGENTA, relief="flat",
                   activebackground="#501a35", command=self._stop_recipe).pack(side="left", padx=3)
+        tk.Button(row, text="🔓 Liberar dongle", bg="#14333b", fg=AMBER, relief="flat",
+                  activebackground="#1a4550",
+                  command=self._liberar_dongle).pack(side="left", padx=3)
         tk.Button(row, text="Copiar comando CLI", bg="#14333b", fg=TEAL, relief="flat",
                   activebackground="#1a4550", command=self._copy_auto_cli).pack(side="left", padx=3)
         tk.Button(row, text="📈 Ver escaneo / escuchar", bg="#14333b", fg=TEAL, relief="flat",
@@ -2709,6 +2805,25 @@ class PanelRF(tk.Tk if tk else object):
                 "protocolos": self.proto_var.get(), "model": self.model_var.get(),
                 "ids": self.sensor_id_var.get(), "canales": self.channel_var.get(),
                 "broker": self.broker_var.get()}
+
+    def _liberar_dongle(self):
+        self._stop_live()
+        holders = dongle_holders()
+        if not holders:
+            messagebox.showinfo("Dongle libre",
+                                "Ningún proceso ocupa el dongle. ✅")
+            return
+        detalle = "\n".join(f"• {h['nombre']} (PID {h['pid']})" for h in holders)
+        if not messagebox.askyesno(
+                "Liberar dongle",
+                f"Estos procesos ocupan el dongle:\n{detalle}\n\n"
+                "¿Cerrarlos para liberar el dongle?"):
+            return
+        cerrados = liberar_dongle(holders)
+        self.after(600, lambda: messagebox.showinfo(
+            "Dongle liberado",
+            "Cerrados: " + ", ".join(h["nombre"] for h in cerrados)
+            + "\nYa puedes escanear o correr la receta."))
 
     def _run_recipe(self):
         self._stop_live()
