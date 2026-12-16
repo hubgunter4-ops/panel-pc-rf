@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Panel RF Tkinter — 433 / 868 / 915 MHz y HF 3-30 MHz (SSB / CW / FT8)
+Para el dongle RTL2832/R828D de Manuel (HP 205, Ubuntu). Solo recepción.
+
+Uso:
+    python3 panel_rf.py              abre el panel
+    python3 panel_rf.py --self-test  prueba la lógica sin abrir ventana
+
+Si falta Tkinter en Ubuntu:  sudo apt install python3-tk
+Sin dependencias externas: solo biblioteca estándar.
+"""
+
+import csv
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+except ImportError:  # permite --self-test aunque falte python3-tk
+    tk = None
+    ttk = None
+    filedialog = None
+
+# ----------------------------------------------------------------------------
+# Datos y lógica (probable sin GUI)
+# ----------------------------------------------------------------------------
+
+C = 299_792_458.0  # velocidad de la luz, m/s
+
+# Ganancias discretas reales del sintonizador R828D/R820T (dB)
+VALID_GAINS = [0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6,
+               19.7, 20.7, 22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2,
+               38.6, 40.2, 42.1, 43.4, 43.9, 44.5, 48.0, 49.6]
+
+MODES = {
+    # modo: (filtro Hz, modo rtl_fm, sample rtl_fm, nota corta)
+    "AM":        (10_000, "am",   24_000, "Banda aérea y onda corta tradicional"),
+    "NFM":       (12_500, "fm",   24_000, "Canales estrechos de voz/datos VHF/UHF"),
+    "WFM":       (180_000, "wbfm", 200_000, "FM comercial (88-108 MHz)"),
+    "USB":       (2_700,  "usb",  48_000, "SSB banda lateral superior (≥10 MHz)"),
+    "LSB":       (2_700,  "lsb",  48_000, "SSB banda lateral inferior (<10 MHz)"),
+    "CW":        (500,    "usb",  48_000, "Telegrafía: filtro estrecho, tono ~700 Hz"),
+    "FT8 (USB)": (3_000,  "usb",  48_000, "FT8 siempre en USB, audio a WSJT-X"),
+}
+
+# (etiqueta, MHz, modo, grupo, nota)
+PRESETS = [
+    ("433.920  Sensores ISM",      433.920, "AM",        "ISM",  "ASK/OOK: mandos, sensores, TPMS. rtl_433 decodifica muchos."),
+    ("434.000  ISM / LoRa 433",    434.000, "NFM",       "ISM",  "Ráfagas FSK/LoRa; NFM solo las detecta, no decodifica LoRa."),
+    ("868.100  LoRa EU868",        868.100, "NFM",       "ISM",  "Canal LoRaWAN EU868. En México la región habitual es 915."),
+    ("868.300  LoRa EU868",        868.300, "NFM",       "ISM",  "Canal LoRaWAN EU868 (868.1 / 868.3 / 868.5)."),
+    ("915.000  LoRa MX/US",        915.000, "NFM",       "ISM",  "902-928 MHz: LoRa/Meshtastic/ELRS en México. Chirp CSS."),
+    ("121.500  Banda aérea",       121.500, "AM",        "AM",   "Frecuencia de guardia aérea. Solo escucha."),
+    ("98.500   FM comercial",      98.500,  "WFM",       "AM",   "Ejemplo WFM: baja la ganancia, satura fácil."),
+    ("3.573    FT8 80 m",          3.573,   "FT8 (USB)", "FT8",  "FT8 80 m, USB."),
+    ("7.074    FT8 40 m",          7.074,   "FT8 (USB)", "FT8",  "FT8 40 m, USB. La más activa de noche."),
+    ("10.136   FT8 30 m",          10.136,  "FT8 (USB)", "FT8",  "FT8 30 m, USB."),
+    ("14.074   FT8 20 m",          14.074,  "FT8 (USB)", "FT8",  "FT8 20 m, USB. La más activa de día."),
+    ("18.100   FT8 17 m",          18.100,  "FT8 (USB)", "FT8",  "FT8 17 m, USB."),
+    ("21.074   FT8 15 m",          21.074,  "FT8 (USB)", "FT8",  "FT8 15 m, USB."),
+    ("24.915   FT8 12 m",          24.915,  "FT8 (USB)", "FT8",  "FT8 12 m, USB."),
+    ("28.074   FT8 10 m",          28.074,  "FT8 (USB)", "FT8",  "FT8 10 m, USB. Cerca del límite del R828D."),
+    ("3.850    SSB 80 m",          3.850,   "LSB",       "HF",   "Voz 80 m en LSB."),
+    ("7.185    SSB 40 m",          7.185,   "LSB",       "HF",   "Voz 40 m en LSB."),
+    ("14.225   SSB 20 m",          14.225,  "USB",       "HF",   "Voz 20 m en USB."),
+    ("21.285   SSB 15 m",          21.285,  "USB",       "HF",   "Voz 15 m en USB."),
+    ("28.400   SSB 10 m",          28.400,  "USB",       "HF",   "Voz 10 m en USB."),
+    ("7.030    CW 40 m",           7.030,   "CW",        "HF",   "CW 40 m, filtro 500 Hz."),
+    ("14.030   CW 20 m",           14.030,  "CW",        "HF",   "CW 20 m, filtro 500 Hz."),
+    ("9.500    Onda corta AM",     9.500,   "AM",        "HF",   "Radiodifusión onda corta en AM."),
+]
+
+GROUP_COLORS = {"ISM": "#19e3c2", "FT8": "#b78cff", "HF": "#ffb347", "AM": "#4db8ff"}
+ENVIRONMENTS = ["Fuerte (FM/celular cerca)", "Urbano normal", "Rural / señal débil"]
+
+
+def nearest_gain(gain):
+    """Ajusta a la ganancia discreta real más cercana del R828D."""
+    return min(VALID_GAINS, key=lambda g: abs(g - float(gain)))
+
+
+def antenna(freq_mhz):
+    """Longitud de onda y medidas de antena en metros."""
+    lam = C / (freq_mhz * 1e6)
+    return lam, lam / 4.0, lam / 2.0  # λ, λ/4, dipolo λ/2 total
+
+
+def fmt_len(meters):
+    if meters >= 1.0:
+        return f"{meters:.2f} m"
+    return f"{meters * 100:.1f} cm"
+
+
+def fmt_mhz(freq_mhz):
+    return f"{freq_mhz:.6f}".rstrip("0").rstrip(".") + " MHz"
+
+
+def suggested_gain(freq_mhz, mode, env):
+    """(inicio, mínimo, máximo) en dB según entorno y banda."""
+    if env.startswith("Fuerte"):
+        lo, hi, start = 7.7, 25.4, 20.7
+    elif env.startswith("Rural"):
+        lo, hi, start = 36.4, 49.6, 43.9
+    else:
+        lo, hi, start = 22.9, 38.6, 32.8
+    if mode == "WFM":  # la FM comercial entra fortísima
+        lo, hi, start = 0.0, 22.9, min(start, 14.4)
+    if freq_mhz < 30:  # HF: el ruido manda, menos ganancia de la que crees
+        hi = min(hi, 40.2)
+        start = min(start, 33.8)
+    return nearest_gain(start), nearest_gain(lo), nearest_gain(hi)
+
+
+def warnings(freq_mhz, mode, gain, env, offset_mhz):
+    out = []
+    if freq_mhz < 24 and offset_mhz == 0:
+        out.append("⚠ HF FUERA DE RANGO: tu R828D sintoniza ~24-1766 MHz. "
+                   "Para 3-24 MHz necesitas upconverter (elige offset 100/125) "
+                   "o muestreo directo con el dongle modificado (rama Q).")
+    if freq_mhz < 30 and offset_mhz > 0:
+        out.append(f"Upconverter +{offset_mhz:.0f} MHz: el dongle sintoniza "
+                   f"{fmt_mhz(freq_mhz + offset_mhz)}; en GQRX pon LNB LO = "
+                   f"-{offset_mhz * 1e6:.0f} para ver la frecuencia real.")
+    if 863 <= freq_mhz <= 870:
+        out.append("868 MHz es la banda ISM europea (EU868). En México la "
+                   "región ISM/LoRa habitual es 902-928 MHz (915). "
+                   "Aquí sirve para recibir/analizar, no asumas canales locales.")
+    if 902 <= freq_mhz <= 928 or 863 <= freq_mhz <= 870:
+        out.append("LoRa es chirp CSS: en NFM solo ves/oyes las ráfagas. "
+                   "Para decodificar: SDRangel o gr-lora, no rtl_fm.")
+    if 433.05 <= freq_mhz <= 434.79:
+        out.append("433 MHz: la mayoría es ASK/OOK (sensores, mandos). "
+                   "AM muestra la envolvente; rtl_433 decodifica muchos protocolos.")
+    if mode == "FT8 (USB)":
+        out.append("FT8: USB, filtro 3 kHz, ganancia fija (AGC apagado) y "
+                   "reloj de la PC sincronizado (NTP); el audio va a WSJT-X.")
+    if mode == "CW":
+        out.append("CW: filtro 300-500 Hz y sintoniza 700 Hz por debajo de la "
+                   "portadora para oír el tono a ~700 Hz.")
+    if freq_mhz < 30 and mode in ("USB", "LSB"):
+        rule = "LSB" if freq_mhz < 10 else "USB"
+        if mode != rule:
+            out.append(f"Convención radioaficionada: {'<10 MHz LSB' if freq_mhz < 10 else '≥10 MHz USB'}; "
+                       f"estás en {mode}, la voz sonará invertida.")
+    if gain > 42 and env.startswith("Fuerte"):
+        out.append("⚠ Ganancia muy alta con señales fuertes cerca: saturación "
+                   "y señales fantasma. Baja hasta que el piso de ruido deje de subir.")
+    if gain < 15 and env.startswith("Rural"):
+        out.append("Ganancia baja para señal débil: sube por pasos mirando el piso de ruido.")
+    return out
+
+
+def build_commands(freq_mhz, mode, gain, ppm, offset_mhz):
+    """Comandos listos para pegar en la terminal de la HP 205."""
+    gain = nearest_gain(gain)
+    _, rtl_mode, sample, _ = MODES[mode]
+    tuned = freq_mhz + (offset_mhz if freq_mhz < 30 else 0)
+    if mode == "CW":
+        tuned -= 0.0007  # tono de 700 Hz en USB
+    cmds = {}
+    prefix = ""
+    if freq_mhz < 24 and offset_mhz == 0:
+        prefix = "# ⚠ Sin upconverter/direct sampling esto NO sintoniza en tu R828D\n"
+    cmds["rtl_fm"] = (
+        f"{prefix}rtl_fm -f {tuned:.6f}M -M {rtl_mode} -s {sample} "
+        f"-g {gain:.1f} -p {ppm:.0f} | play -r 48000 -t raw -e s -b 16 -c 1 -V1 -"
+    )
+    if 300 <= freq_mhz <= 1000:
+        cmds["rtl_433"] = f"rtl_433 -f {freq_mhz:.3f}M -g {gain:.1f} -p {ppm:.0f} -s 250k"
+    half = 1.0 if freq_mhz >= 100 else 0.05
+    bin_khz = 10 if freq_mhz >= 100 else 1
+    cmds["rtl_power"] = (
+        f"rtl_power -f {freq_mhz - half:.3f}M:{freq_mhz + half:.3f}M:{bin_khz}k "
+        f"-g {gain:.1f} -p {ppm:.0f} -i 1 -e 60 barrido.csv"
+    )
+    filt = MODES[mode][0]
+    lnb = f"-{offset_mhz * 1e6:.0f}" if (freq_mhz < 30 and offset_mhz) else "0"
+    cmds["GQRX"] = (
+        f"GQRX → Device rtl=0 · Input rate 2400000 · LNB LO {lnb} · "
+        f"Freq. correction {ppm:.0f} ppm · AGC apagado · Ganancia {gain:.1f} dB · "
+        f"Modo {mode} · Filtro {filt / 1000:g} kHz · Frecuencia {fmt_mhz(freq_mhz)}"
+    )
+    return cmds
+
+
+def parse_protocols(text):
+    """'19, 44' -> [19, 44] (solo esos); '-8, -19' -> deshabilita esos.
+    El primer -R manda: positivo = solo los listados, negativo = todos menos esos."""
+    out = []
+    for part in str(text or "").replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError:
+            raise ValueError(f"Protocolo no válido: {part!r} (usa números, ej. 19 o -8)")
+    return out
+
+
+def parse_value_list(text):
+    """'123, 999' -> ['123', '999']; acepta coma, punto y coma o espacios."""
+    if isinstance(text, (list, tuple)):
+        return [str(v).strip() for v in text if str(v).strip()]
+    return [p for p in str(text or "").replace(";", ",").replace(" ", ",").split(",") if p]
+
+
+def _jq_list_condition(field, values, var):
+    """Lista robusta: da igual si el JSON trae 1 o "1", y si el campo falta
+    (.field // "") no hay coincidencia falsa. Equivale a IN(.field; ...)
+    cuando todos los valores son números."""
+    quoted = ", ".join('"' + v.replace('"', '\\"') + '"' for v in values)
+    return f'((.{field} // "") | tostring as ${var} | [{quoted}] | index(${var}) != null)'
+
+
+def filter_match(event, model="", sensor_id="", channel=""):
+    """¿El evento JSON es de alguna de las unidades buscadas?
+    sensor_id/channel aceptan listas: '123,999' / '1,2'."""
+    if model and str(model).lower() not in str(event.get("model", "")).lower():
+        return False
+    ids = parse_value_list(sensor_id)
+    if ids and str(event.get("id", "")) not in ids:
+        return False
+    channels = parse_value_list(channel)
+    if channels and str(event.get("channel", "")) not in channels:
+        return False
+    return True
+
+
+def build_rtl433_filter(freq_mhz, gain, ppm, protocols_text="", model="",
+                        sensor_id="", channel="", broker="localhost:1883", seconds=60):
+    """Automatiza el aislamiento de un sensor: descubrimiento + filtro por
+    protocolo (-R), modelo, id y channel, para jq / Python / MQTT / HA."""
+    gain = nearest_gain(gain)
+    protocols = parse_protocols(protocols_text)
+    r_flags = "".join(f" -R {p}" for p in protocols)
+    base = f"rtl_433 -f {freq_mhz:.3f}M -g {gain:.1f} -p {ppm:.0f} -s 250k{r_flags}"
+
+    ids = parse_value_list(sensor_id)        # varios IDs: "12345,67890"
+    channels = parse_value_list(channel)     # varios canales: "1,2"
+    conditions = []
+    if str(model).strip():
+        safe = str(model).strip().replace('"', '\\"')
+        conditions.append(f'(.model // "" | test("{safe}"; "i"))')
+    if channels:
+        conditions.append(_jq_list_condition("channel", channels, "ch"))
+    if ids:
+        conditions.append(_jq_list_condition("id", ids, "id"))
+    jq_expr = "select(" + " and ".join(conditions) + ")" if conditions else "."
+
+    py_cond = (f"filter_match(d, model={str(model).strip()!r}, "
+               f"sensor_id={ids!r}, channel={channels!r})")
+    ha_conditions = []
+    if str(model).strip():
+        ha_conditions.append(f"'{str(model).strip().lower()}' in "
+                             "(trigger.payload_json.model | default('') | lower)")
+    if ids:
+        ha_conditions.append(f"trigger.payload_json.id | string in {ids!r}")
+    if channels:
+        ha_conditions.append(f"trigger.payload_json.channel | string in {channels!r}")
+    ha_expr = " and ".join(ha_conditions) or "true"
+
+    return {
+        "protocolos": "rtl_433 -R help | grep -i <nombre>   # busca el número de tu modelo",
+        "descubrimiento": (f"timeout {seconds} {base} -F json -M time:iso "
+                           f"| tee captura_rtl433.jsonl"),
+        "resumen": ("jq -r '[.model, .id, .channel] | @tsv' captura_rtl433.jsonl "
+                    "| sort | uniq -c | sort -nr   # quién transmite y cuánto"),
+        "jq": f"{base} -F json -M time:iso | jq -c '{jq_expr}'",
+        "python": (f"{base} -F json -M time:iso | python3 -c \""
+                   "import sys, json; "
+                   f"model={str(model).strip()!r}; ids={ids!r}; chs={channels!r}; "
+                   "[print(l, end='') for l in sys.stdin if "
+                   "(lambda d: (not model or model.lower() in str(d.get('model','')).lower()) "
+                   "and (not ids or str(d.get('id','')) in ids) "
+                   "and (not chs or str(d.get('channel','')) in chs))(json.loads(l))]\""),
+        "mqtt": (f"{base} -M protocol -F \"mqtt://{broker},retain=0,"
+                 "base=rtl_433,events=rtl_433/events,"
+                 "devices=rtl_433/devices[/model][/channel][/id]\""),
+        "home_assistant": (
+            "# Automatización HA: escucha rtl_433/events y actúa solo con tu unidad\n"
+            "trigger:\n"
+            "  - platform: mqtt\n"
+            "    topic: rtl_433/events\n"
+            "condition:\n"
+            "  - condition: template\n"
+            f"    value_template: \"{{{{ {ha_expr} }}}}\"\n"
+            "action:\n"
+            "  - service: persistent_notification.create\n"
+            "    data:\n"
+            "      title: Sensor RF\n"
+            "      message: \"{{ trigger.payload }}\""),
+        "_py_cond": py_cond,
+    }
+
+
+def noise_floor_stats(values):
+    """Piso de ruido de una lista de bins dB: mediana (robusta), media y pico."""
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        raise ValueError("sin valores")
+    mid = len(vals) // 2
+    median = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    return {"mediana": median, "media": sum(vals) / len(vals),
+            "pico": vals[-1], "snr_pico": vals[-1] - median, "bins": len(vals)}
+
+
+def build_calibration(freq_mhz, gain, ppm, env):
+    """Calibración de ganancia y piso de ruido para rtl_power / rtl_433.
+    AGC fuera: ganancia manual moderada, sin saturar con FM/celular cerca."""
+    gain = nearest_gain(gain)
+    start, _lo, _hi = suggested_gain(freq_mhz, "NFM", env)
+    g_low = nearest_gain(max(0.0, start - 7))
+    g_high = nearest_gain(min(49.6, start + 7))
+    half = 0.15 if freq_mhz >= 100 else 0.05
+    bin_khz = 10 if freq_mhz >= 100 else 1
+    sweep = f"{freq_mhz - half:.3f}M:{freq_mhz + half:.3f}M:{bin_khz}k"
+    analyzer = (
+        "python3 -c \"import csv,sys,statistics; "
+        "v=[float(x) for r in csv.reader(open(sys.argv[1])) for x in r[6:] if x.strip()]; "
+        "m=statistics.median(v); "
+        "print(f'bins={len(v)} piso(mediana)={m:.1f} dB media={sum(v)/len(v):.1f} dB "
+        "pico={max(v):.1f} dB SNR_pico={max(v)-m:.1f} dB')\"")
+    return {
+        "ganancias": "rtl_433 -g 999 -T 1   # librtlsdr lista los pasos reales de tu sintonizador",
+        "prueba_baja": f"rtl_power -f {sweep} -g {g_low:.1f} -p {ppm:.0f} -1 prueba_g{g_low:.0f}.csv",
+        "prueba_alta": f"rtl_power -f {sweep} -g {g_high:.1f} -p {ppm:.0f} -1 prueba_g{g_high:.0f}.csv",
+        "analizar_baja": f"{analyzer} prueba_g{g_low:.0f}.csv",
+        "analizar_alta": f"{analyzer} prueba_g{g_high:.0f}.csv",
+        "fina": (f"rtl_power -f {sweep} -g {gain:.1f} -p {ppm:.0f} "
+                 f"-i 10 -c 20% -e 60 piso_ruido.csv   # integración + recorte de bordes"),
+        "nivel_433": (f"rtl_433 -f {freq_mhz:.3f}M -g {gain:.1f} -p {ppm:.0f} -s 250k "
+                      "-M level -F json | jq -c '{model,id,channel,rssi,snr,noise}'"),
+        "_g_low": g_low, "_g_high": g_high,
+    }
+
+
+def calibration_advice(gain, env, noise=None, peak=None, ghosts=False, lost=False):
+    """Siguiente ganancia según síntomas y SNR medido."""
+    gain = nearest_gain(gain)
+    if ghosts:
+        nxt = nearest_gain(max(0.0, gain - 10))
+        return (f"SATURACIÓN: baja de {gain:.1f} a ~{nxt:.1f} dB y repite la prueba. "
+                "Si las fantasmas desaparecen y la señal real se queda, ese es tu punto.")
+    if lost:
+        idx = VALID_GAINS.index(gain)
+        nxt = VALID_GAINS[min(idx + 2, len(VALID_GAINS) - 1)]
+        return (f"Pierdes paquetes de un sensor cercano: sube de {gain:.1f} a {nxt:.1f} dB "
+                "(dos pasos) y vigila que no aparezcan decodificaciones erróneas.")
+    if noise is not None and peak is not None:
+        snr = peak - noise
+        if snr < 6:
+            return (f"SNR {snr:.1f} dB, justo: antes de subir ganancia mejora antena/ubicación "
+                    "y estrecha el filtro; si subes, un solo paso y vuelve a medir el piso.")
+        if snr < 15:
+            return f"SNR {snr:.1f} dB usable: deja la ganancia en {gain:.1f} dB y anota el piso {noise:.0f} dB como referencia."
+        return (f"SNR {snr:.1f} dB con margen: incluso podrías bajar un paso desde {gain:.1f} dB "
+                "para ganar limpieza sin perder la señal.")
+    start, lo, hi = suggested_gain(433.92, "NFM", env)
+    return (f"Empieza en {start:.1f} dB (rango {lo:.1f}-{hi:.1f} para tu entorno), mide el piso "
+            "con la prueba baja/alta y mete ruido/pico en la pestaña Panel RF.")
+
+
+# banda: (inicio MHz, fin MHz, modo de escucha, bin kHz)
+SCAN_BANDS = {
+    "433 ISM (433.05-434.79)": (433.05, 434.79, "AM", 10),
+    "868 EU868 (863-870)": (863.0, 870.0, "NFM", 25),
+    "915 MX/US (902-928)": (902.0, 928.0, "NFM", 50),
+    "FM comercial (88-108)": (88.0, 108.0, "WFM", 50),
+    "Banda aérea (118-137)": (118.0, 137.0, "AM", 25),
+    "HF 40 m (7.0-7.3)": (7.0, 7.3, "LSB", 1),
+    "HF 20 m (14.0-14.35)": (14.0, 14.35, "USB", 1),
+    "HF 10 m (28.0-29.7)": (28.0, 29.7, "USB", 5),
+}
+
+
+def build_scan(band_label, gain, ppm, offset_mhz=0):
+    """Comando rtl_power de un barrido + modo de escucha de la banda."""
+    lo, hi, mode, bin_khz = SCAN_BANDS[band_label]
+    shift = offset_mhz if hi < 30 else 0
+    warn = ""
+    if hi < 24 and not offset_mhz:
+        warn = ("# ⚠ HF <24 MHz: sin upconverter/muestreo directo tu R828D no llega; "
+                "elige offset 100/125 en el Panel RF\n")
+    cmd = (f"{warn}rtl_power -f {lo + shift:.3f}M:{hi + shift:.3f}M:{bin_khz}k "
+           f"-g {nearest_gain(gain):.1f} -p {ppm:.0f} -c 20% -1 escaneo.csv")
+    return {"comando": cmd, "modo": mode, "lo": lo, "hi": hi, "bin_khz": bin_khz}
+
+
+def parse_rtl_power_csv(text):
+    """CSV de rtl_power -> [(MHz, dB), ...] con el máximo por bin si se repite."""
+    best = {}
+    for row in csv.reader(text.splitlines()):
+        if len(row) < 7:
+            continue
+        try:
+            low, step = float(row[2]), float(row[4])
+            values = [float(v) for v in row[6:] if v.strip()]
+        except ValueError:
+            continue
+        for i, value in enumerate(values):
+            freq = (low + step * (i + 0.5)) / 1e6
+            if freq not in best or value > best[freq]:
+                best[freq] = value
+    return sorted(best.items())
+
+
+def find_peaks(points, threshold_db=10.0, min_separation_mhz=0.05, top=20):
+    """Picos sobre el piso de ruido (mediana + umbral), rankeados por nivel.
+    Devuelve (piso, [picos], canal_más_tranquilo)."""
+    if not points:
+        return None, [], None
+    stats = noise_floor_stats([v for _f, v in points])
+    floor = stats["mediana"]
+    candidates = []
+    for i, (freq, level) in enumerate(points):
+        left = points[i - 1][1] if i > 0 else -999
+        right = points[i + 1][1] if i < len(points) - 1 else -999
+        if level >= left and level >= right and level - floor >= threshold_db:
+            candidates.append({"freq": freq, "level": level, "snr": level - floor})
+    candidates.sort(key=lambda p: p["level"], reverse=True)
+    peaks = []
+    for cand in candidates:
+        if all(abs(cand["freq"] - p["freq"]) >= min_separation_mhz for p in peaks):
+            peaks.append(cand)
+        if len(peaks) >= top:
+            break
+    quiet = min(points[2:-2] or points, key=lambda p: p[1])
+    return floor, peaks, {"freq": quiet[0], "level": quiet[1]}
+
+
+def recommendation(freq_mhz, mode, gain, env, ppm, offset_mhz, noise=None, peak=None):
+    gain = nearest_gain(gain)
+    filt, _, _, mode_note = MODES[mode]
+    lam, quarter, dipole = antenna(freq_mhz)
+    start, lo, hi = suggested_gain(freq_mhz, mode, env)
+    lines = [
+        f"FRECUENCIA   {fmt_mhz(freq_mhz)}   (λ = {fmt_len(lam)})",
+        f"MODO         {mode} — {mode_note}",
+        f"FILTRO       {filt / 1000:g} kHz",
+        f"GANANCIA     {gain:.1f} dB  (sugerida {start:.1f}, rango {lo:.1f}-{hi:.1f} dB, AGC apagado)",
+        f"PPM          {ppm:.0f}  (error a esta f: {freq_mhz * ppm:+.0f} Hz)",
+        f"ANTENA       λ/4 = {fmt_len(quarter)} · dipolo λ/2 = {fmt_len(dipole)} "
+        f"(cada brazo {fmt_len(quarter)})",
+    ]
+    if noise is not None and peak is not None:
+        snr = peak - noise
+        verdict = ("débil: estrecha el filtro, mejora antena/ubicación" if snr < 6 else
+                   "usable" if snr < 15 else "buena señal")
+        lines.append(f"SNR          {snr:.1f} dB (pico {peak:.0f} − ruido {noise:.0f}) → {verdict}")
+    lines += ["", "AJUSTE DE GANANCIA, PASO A PASO",
+              "1. AGC apagado y ganancia baja (ej. 12.5 dB).",
+              "2. Sube por pasos: el piso de ruido debe subir suave.",
+              "3. Cuando el ruido ya no mejora la señal (o aparecen copias/",
+              "   fantasmas de FM/celular), baja un paso: ese es tu punto.",
+              "4. Si ves señales donde no debería haber, es saturación:",
+              "   baja 10 dB y repite. Cerca de FM/celular manda la antena,",
+              "   no la ganancia."]
+    warns = warnings(freq_mhz, mode, gain, env, offset_mhz)
+    if warns:
+        lines += ["", "AVISOS"] + [f"• {w}" for w in warns]
+    return "\n".join(lines)
+
+
+def self_test():
+    assert nearest_gain(33) == 32.8
+    assert nearest_gain(50) == 49.6
+    lam, quarter, _ = antenna(433.92)
+    assert abs(quarter * 100 - 17.3) < 0.2, quarter
+    cmds = build_commands(14.074, "FT8 (USB)", 32.8, -9, 125)
+    assert "139.074000M" in cmds["rtl_fm"] and "-p -9" in cmds["rtl_fm"], cmds
+    assert any("FUERA DE RANGO" in w for w in warnings(7.074, "FT8 (USB)", 30, ENVIRONMENTS[1], 0))
+    assert any("EU868" in w for w in warnings(868.1, "NFM", 30, ENVIRONMENTS[1], 0))
+    rec = recommendation(915.0, "NFM", 32.8, ENVIRONMENTS[1], -9, 0, noise=-70, peak=-45)
+    assert "SNR" in rec and "25.0 dB" in rec
+    assert parse_protocols("19, 44") == [19, 44]
+    assert parse_protocols("-8 -19") == [-8, -19]
+    f = build_rtl433_filter(433.92, 32.8, -9, protocols_text="19",
+                            model="Nexus", sensor_id="12345,67890", channel="1,2")
+    assert "-R 19" in f["jq"] and '["12345", "67890"]' in f["jq"], f["jq"]
+    assert '["1", "2"]' in f["jq"] and "index($id) != null" in f["jq"], f["jq"]
+    assert "mqtt://" in f["mqtt"] and "rtl_433/events" in f["home_assistant"]
+    assert "in ['12345', '67890']" in f["home_assistant"]
+    assert filter_match({"model": "Nexus-TH", "id": 67890, "channel": "2"},
+                        model="nexus", sensor_id="12345,67890", channel="1,2")
+    assert not filter_match({"model": "Nexus-TH", "id": 999, "channel": 1},
+                            model="nexus", sensor_id="12345,67890", channel="1,2")
+    assert not filter_match({"model": "Nexus-TH", "id": 12345},
+                            model="nexus", sensor_id="12345,67890", channel="1,2")
+    cal = build_calibration(433.92, 32.8, -9, ENVIRONMENTS[1])
+    assert "-g 999" in cal["ganancias"] and "-M level" in cal["nivel_433"]
+    assert "-i 10" in cal["fina"] and "-c 20%" in cal["fina"]
+    stats = noise_floor_stats([-70, -69, -71, -70, -45])
+    assert stats["mediana"] == -70 and stats["snr_pico"] == 25
+    assert "SATURACIÓN" in calibration_advice(43.9, ENVIRONMENTS[0], ghosts=True)
+    scan = build_scan("433 ISM (433.05-434.79)", 32.8, -9)
+    assert "433.050M:434.790M:10k" in scan["comando"]
+    pts = parse_rtl_power_csv(
+        "2026-12-16,10:00:00,433000000,434000000,100000,10,"
+        "-70,-69,-45,-70,-71,-70,-60,-70,-69,-72\n")
+    floor, peaks, quiet = find_peaks(pts, threshold_db=10, min_separation_mhz=0.05)
+    assert floor == -70 and len(peaks) == 2 and abs(peaks[0]["freq"] - 433.25) < 0.01
+    assert quiet["level"] == -71  # bordes recortados
+    print("self-test OK: ganancia discreta, antena 433.92, comandos FT8+upconverter, "
+          "avisos HF/868, SNR, filtro rtl_433 -R/id/channel, calibración/piso de ruido, "
+          "escaneo/picos")
+    return 0
+
+
+# ----------------------------------------------------------------------------
+# Interfaz Tkinter
+# ----------------------------------------------------------------------------
+
+BG, PANEL, PANEL2 = "#071014", "#0d1b22", "#12242e"
+TEAL, MAGENTA, AMBER, TEXT, MUTED = "#19e3c2", "#ff3ea5", "#ffb347", "#e8f4f2", "#8fb3ad"
+CONFIG_PATH = os.path.expanduser("~/.panel_rf.json")
+
+
+class PanelRF(tk.Tk if tk else object):
+    def __init__(self):
+        super().__init__()
+        self.title("Panel RF — 433/868/915 MHz · HF SSB/CW/FT8")
+        self.configure(bg=BG)
+        self.geometry("1300x880")
+        self.minsize(1100, 760)
+
+        cfg = {}
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            pass
+
+        self.freq_var = tk.StringVar(value=str(cfg.get("freq", 433.92)))
+        self.mode_var = tk.StringVar(value=cfg.get("mode", "AM"))
+        self.env_var = tk.StringVar(value=cfg.get("env", ENVIRONMENTS[1]))
+        self.gain_var = tk.DoubleVar(value=cfg.get("gain", 32.8))
+        self.ppm_var = tk.StringVar(value=str(cfg.get("ppm", -9)))  # tu dongle: -9
+        self.offset_var = tk.StringVar(value=str(cfg.get("offset", 0)))
+        self.noise_var = tk.StringVar(value="")
+        self.peak_var = tk.StringVar(value="")
+        # Filtro rtl_433: protocolo(s) -R, modelo, id, channel, broker MQTT
+        self.proto_var = tk.StringVar(value=str(cfg.get("proto", "")))
+        self.model_var = tk.StringVar(value=str(cfg.get("model", "")))
+        self.sensor_id_var = tk.StringVar(value=str(cfg.get("sensor_id", "")))
+        self.channel_var = tk.StringVar(value=str(cfg.get("channel", "")))
+        self.broker_var = tk.StringVar(value=str(cfg.get("broker", "localhost:1883")))
+        self.output_var = tk.StringVar(value=str(cfg.get("output", "jq (JSON)")))
+        self.scan_band_var = tk.StringVar(value=list(SCAN_BANDS)[0])
+        self.scan_threshold_var = tk.StringVar(value="10")
+        self.scan_status_var = tk.StringVar(value="Sin escaneo todavía.")
+        self.ghosts_var = tk.BooleanVar(value=False)
+        self.lost_var = tk.BooleanVar(value=False)
+        self.note_var = tk.StringVar(value="Elige un preset o escribe la frecuencia. Solo recepción.")
+        self.status_var = tk.StringVar(value="Listo.")
+        self._zones = []
+
+        self._build()
+        self.update_panel()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    # -- construcción ---------------------------------------------------------
+    def _label(self, parent, text, **kw):
+        return tk.Label(parent, text=text, bg=kw.pop("bg", PANEL), fg=kw.pop("fg", TEXT),
+                        font=kw.pop("font", ("DejaVu Sans", 10)), **kw)
+
+    def _build(self):
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(header, text="📡 PANEL RF", bg=BG, fg=TEAL,
+                 font=("DejaVu Sans", 20, "bold")).pack(side="left")
+        tk.Label(header, text=" 433 / 868 / 915 MHz · HF 3–30 MHz SSB/CW/FT8 · RTL2832/R828D",
+                 bg=BG, fg=MUTED, font=("DejaVu Sans", 11)).pack(side="left", pady=(8, 0))
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure("TNotebook.Tab", background=PANEL2, foreground=MUTED,
+                        padding=(14, 6), font=("DejaVu Sans", 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", "#14333b")],
+                  foreground=[("selected", TEAL)])
+        style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2,
+                        foreground=TEXT, arrowcolor=TEAL, selectbackground=PANEL2,
+                        selectforeground=TEAL)
+        style.map("TCombobox", fieldbackground=[("readonly", PANEL2)],
+                  foreground=[("readonly", TEXT)],
+                  selectbackground=[("readonly", PANEL2)],
+                  selectforeground=[("readonly", TEAL)])
+
+        tk.Label(self, textvariable=self.status_var, bg=BG, fg=MUTED,
+                 font=("DejaVu Sans", 9)).pack(side="bottom", anchor="w", padx=12, pady=(2, 8))
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 0))
+        tab_panel = tk.Frame(self.notebook, bg=BG)
+        tab_filter = tk.Frame(self.notebook, bg=BG)
+        tab_cal = tk.Frame(self.notebook, bg=BG)
+        tab_scan = tk.Frame(self.notebook, bg=BG)
+        self.notebook.add(tab_panel, text="  Panel RF  ")
+        self.notebook.add(tab_filter, text="  Filtro rtl_433: un sensor  ")
+        self.notebook.add(tab_cal, text="  Calibrar ganancia / ruido  ")
+        self.notebook.add(tab_scan, text="  Escaneo y escucha  ")
+        self._tab_filter = tab_filter
+
+        self.canvas = tk.Canvas(tab_panel, height=80, bg=PANEL, highlightthickness=1,
+                                highlightbackground="#1d3a44")
+        self.canvas.pack(fill="x", pady=6)
+        self.canvas.bind("<Configure>", lambda _e: self._draw_map())
+        self.canvas.bind("<Button-1>", self._map_click)
+
+        main = tk.Frame(tab_panel, bg=BG)
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=0, minsize=262)
+        main.columnconfigure(1, weight=1, minsize=368)
+        main.columnconfigure(2, weight=1, minsize=430)
+        main.rowconfigure(0, weight=1)
+
+        self._build_presets(main)
+        self._build_controls(main)
+        self._build_results(main)
+        self._build_commands(tab_panel)
+        self._build_filter(tab_filter)
+        self._build_calibration(tab_cal)
+        self._build_scan(tab_scan)
+
+    def _build_presets(self, main):
+        frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self._label(frame, "PRESETS", fg=TEAL, font=("DejaVu Sans", 11, "bold")).pack(
+            anchor="w", padx=10, pady=(8, 4))
+        canvas = tk.Canvas(frame, bg=PANEL, highlightthickness=0, width=238)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=PANEL)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=(0, 8))
+        scroll.pack(side="right", fill="y", pady=(0, 8))
+        canvas.bind_all("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        last_group = None
+        for label, freq, mode, group, note in PRESETS:
+            if group != last_group:
+                self._label(inner, {"ISM": "— ISM / LoRa —", "FT8": "— FT8 (USB) —",
+                                    "HF": "— HF SSB/CW —", "AM": "— AM / WFM —"}[group],
+                            fg=GROUP_COLORS[group], font=("DejaVu Sans", 9, "bold")).pack(
+                    anchor="w", padx=6, pady=(8, 2))
+                last_group = group
+            tk.Button(inner, text=label, anchor="w", bg=PANEL2, fg=TEXT, relief="flat",
+                      activebackground="#1a3542", activeforeground=GROUP_COLORS[group],
+                      font=("DejaVu Sans Mono", 9), width=30,
+                      command=lambda f=freq, m=mode, n=note: self._preset(f, m, n)).pack(
+                fill="x", padx=6, pady=1)
+
+    def _build_controls(self, main):
+        frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
+        pad = {"padx": 12, "pady": 3}
+        self._label(frame, "SINTONÍA", fg=TEAL, font=("DejaVu Sans", 11, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 2))
+
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+        self._label(row, "Frecuencia (MHz)").pack(side="left")
+        entry = tk.Entry(row, textvariable=self.freq_var, width=14, bg=PANEL2, fg=TEAL,
+                         insertbackground=TEAL, relief="flat", font=("DejaVu Sans Mono", 13, "bold"))
+        entry.pack(side="right")
+        entry.bind("<Return>", lambda _e: self.update_panel())
+        entry.bind("<FocusOut>", lambda _e: self.update_panel())
+
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+        self._label(row, "Demodulación").pack(side="left")
+        mode_box = ttk.Combobox(row, textvariable=self.mode_var, values=list(MODES),
+                                state="readonly", width=13)
+        mode_box.pack(side="right")
+        mode_box.bind("<<ComboboxSelected>>", lambda _e: self.update_panel())
+
+        self._label(frame, "AM: banda aérea/onda corta · NFM: canales estrechos "
+                           "VHF/UHF · WFM: FM comercial · SSB: LSB <10, USB ≥10 MHz",
+                    fg=MUTED, font=("DejaVu Sans", 9), justify="left",
+                    wraplength=340).pack(anchor="w", padx=12)
+
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+        self._label(row, "Upconverter HF (MHz)").pack(side="left")
+        off_box = ttk.Combobox(row, textvariable=self.offset_var, values=["0", "100", "125"],
+                               state="readonly", width=13)
+        off_box.pack(side="right")
+        off_box.bind("<<ComboboxSelected>>", lambda _e: self.update_panel())
+
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+        self._label(row, "Corrección PPM").pack(side="left")
+        ppm_entry = tk.Entry(row, textvariable=self.ppm_var, width=14, bg=PANEL2, fg=TEXT,
+                             insertbackground=TEAL, relief="flat", font=("DejaVu Sans Mono", 11))
+        ppm_entry.pack(side="right")
+        ppm_entry.bind("<Return>", lambda _e: self.update_panel())
+        ppm_entry.bind("<FocusOut>", lambda _e: self.update_panel())
+
+        self._label(frame, "GANANCIA (sin AGC)", fg=MAGENTA,
+                    font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(14, 0))
+        self._label(frame, "Ajústala mirando el piso de ruido, no al máximo.",
+                    fg=MUTED, font=("DejaVu Sans", 9)).pack(anchor="w", padx=12, pady=(0, 2))
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+        self._label(row, "Entorno").pack(side="left")
+        env_box = ttk.Combobox(row, textvariable=self.env_var, values=ENVIRONMENTS,
+                               state="readonly", width=26)
+        env_box.pack(side="right")
+        env_box.bind("<<ComboboxSelected>>", lambda _e: self.update_panel())
+
+        self.gain_label = self._label(frame, "", fg=AMBER, font=("DejaVu Sans Mono", 12, "bold"))
+        self.gain_label.pack(anchor="w", padx=12)
+        slider = tk.Scale(frame, from_=0, to=49.6, resolution=0.1, orient="horizontal",
+                          length=340, variable=self.gain_var, bg=PANEL, fg=TEXT,
+                          troughcolor=PANEL2, highlightthickness=0, showvalue=False,
+                          command=lambda _v: self.update_panel(snap=False))
+        slider.pack(fill="x", padx=12)
+        slider.bind("<ButtonRelease-1>", lambda _e: self.update_panel(snap=True))
+        tk.Button(frame, text="Aplicar ganancia sugerida", bg="#14333b", fg=TEAL, relief="flat",
+                  activebackground="#1a4550", command=self._apply_suggested).pack(
+            anchor="w", padx=12, pady=4)
+
+        self._label(frame, "MEDICIÓN (opcional, de GQRX)", fg=TEAL,
+                    font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
+        for text, var in (("Piso de ruido (dB)", self.noise_var), ("Pico de señal (dB)", self.peak_var)):
+            row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", **pad)
+            self._label(row, text).pack(side="left")
+            e = tk.Entry(row, textvariable=var, width=14, bg=PANEL2, fg=TEXT,
+                         insertbackground=TEAL, relief="flat", font=("DejaVu Sans Mono", 11))
+            e.pack(side="right")
+            e.bind("<Return>", lambda _e: self.update_panel())
+            e.bind("<FocusOut>", lambda _e: self.update_panel())
+
+        self._label(frame, "", textvariable=self.note_var, fg=AMBER, wraplength=330,
+                    justify="left", font=("DejaVu Sans", 9)).pack(anchor="w", padx=12, pady=(12, 10))
+
+    def _build_results(self, main):
+        frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.grid(row=0, column=2, sticky="nsew")
+        self._label(frame, "RECOMENDACIÓN", fg=TEAL, font=("DejaVu Sans", 11, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 4))
+        self.result = tk.Text(frame, width=58, height=20, bg=PANEL, fg=TEXT, relief="flat",
+                              wrap="word", font=("DejaVu Sans Mono", 10), padx=12, pady=4)
+        self.result.pack(fill="both", expand=True, padx=4, pady=(0, 8))
+
+    def _build_commands(self, parent):
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="x", pady=(8, 4))
+        head = tk.Frame(frame, bg=PANEL); head.pack(fill="x", padx=12, pady=(8, 2))
+        self._label(head, "COMANDOS PARA LA HP 205 (pegar en terminal; cierra antes lo que use el dongle)",
+                    fg=MAGENTA, font=("DejaVu Sans", 10, "bold")).pack(side="left")
+        for text, key in (("Copiar rtl_fm", "rtl_fm"), ("Copiar rtl_433", "rtl_433"),
+                          ("Copiar barrido", "rtl_power"), ("Copiar todo", None)):
+            tk.Button(head, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550",
+                      command=lambda k=key: self._copy(k)).pack(side="right", padx=3)
+        self.commands = tk.Text(frame, height=4, width=110, bg="#050c0f", fg="#9fe8d8",
+                                relief="flat", wrap="word",
+                                font=("DejaVu Sans Mono", 9), padx=12, pady=6)
+        self.commands.pack(fill="x", padx=4, pady=(0, 8))
+
+    def _build_filter(self, parent):
+        """Pestaña: aislar un sensor/modelo concreto en rtl_433, automático."""
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, pady=6)
+        self._label(frame, "AISLAR UN SENSOR EN rtl_433", fg=TEAL,
+                    font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(frame,
+                    "1) Descubre quién transmite (60 s en JSON) y mira el resumen por modelo/id/channel.   "
+                    "2) Busca el número de protocolo de tu modelo con -R help.   "
+                    "3) Rellena protocolo/modelo/id/channel y copia el comando ya filtrado.\n"
+                    "-R positivo = SOLO esos decodificadores · -R negativo = todos menos esos · "
+                    "id/channel aceptan listas (12345,67890 y 1,2) y separan tus unidades "
+                    "entre varias del mismo modelo. Usa la frecuencia y ganancia del Panel RF.",
+                    fg=MUTED, font=("DejaVu Sans", 10), justify="left",
+                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+
+        grid = tk.Frame(frame, bg=PANEL)
+        grid.pack(fill="x", padx=14)
+        fields = [
+            ("Protocolos -R (ej. 19 o -8,-19)", self.proto_var, 22),
+            ("Modelo contiene (ej. Nexus)", self.model_var, 22),
+            ("id(s) — ej. 12345,67890", self.sensor_id_var, 20),
+            ("channel(s) — ej. 1,2", self.channel_var, 14),
+            ("Broker MQTT", self.broker_var, 20),
+        ]
+        for col, (text, var, width) in enumerate(fields):
+            cell = tk.Frame(grid, bg=PANEL)
+            cell.grid(row=0, column=col, sticky="w", padx=(0, 14))
+            self._label(cell, text, fg=MUTED, font=("DejaVu Sans", 9)).pack(anchor="w")
+            entry = tk.Entry(cell, textvariable=var, width=width, bg=PANEL2, fg=TEAL,
+                             insertbackground=TEAL, relief="flat",
+                             font=("DejaVu Sans Mono", 12))
+            entry.pack(anchor="w", pady=2)
+            entry.bind("<KeyRelease>", lambda _e: self._update_filter())
+            entry.bind("<FocusOut>", lambda _e: self._update_filter())
+
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(10, 4))
+        self._label(row, "Salida:").pack(side="left")
+        out_box = ttk.Combobox(row, textvariable=self.output_var, state="readonly", width=18,
+                               values=["jq (JSON)", "Python", "MQTT", "Home Assistant"])
+        out_box.pack(side="left", padx=8)
+        out_box.bind("<<ComboboxSelected>>", lambda _e: self._update_filter())
+        for text, key in (("Copiar descubrimiento", "descubrimiento"),
+                          ("Copiar resumen", "resumen"),
+                          ("Copiar -R help", "protocolos"),
+                          ("Copiar comando filtrado", "filtrado")):
+            tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550",
+                      command=lambda k=key: self._copy_filter(k)).pack(side="right", padx=3)
+
+        self.filter_text = tk.Text(frame, height=16, width=118, bg="#050c0f", fg="#9fe8d8",
+                                   relief="flat", wrap="word",
+                                   font=("DejaVu Sans Mono", 10), padx=12, pady=8)
+        self.filter_text.pack(fill="both", expand=True, padx=10, pady=(4, 12))
+
+    def _update_filter(self):
+        if not hasattr(self, "filter_text"):
+            return
+        freq, _mode, gain, _env, ppm, _off = self._values()
+        try:
+            cmds = build_rtl433_filter(freq, gain, ppm, self.proto_var.get(),
+                                       self.model_var.get(), self.sensor_id_var.get(),
+                                       self.channel_var.get(), self.broker_var.get())
+        except ValueError as exc:
+            self.filter_text.configure(state="normal")
+            self.filter_text.delete("1.0", "end")
+            self.filter_text.insert("1.0", f"⚠ {exc}")
+            self.filter_text.configure(state="disabled")
+            self._filter_cmds = {}
+            return
+        key = {"jq (JSON)": "jq", "Python": "python", "MQTT": "mqtt",
+               "Home Assistant": "home_assistant"}.get(self.output_var.get(), "jq")
+        cmds["filtrado"] = cmds[key]
+        self._filter_cmds = cmds
+        warn = ""
+        if not (300 <= freq <= 1000):
+            warn = ("\n⚠ La frecuencia del panel no es ISM (433/868/915): rtl_433 "
+                    "decodifica sensores ISM; elige un preset ISM en el Panel RF.\n")
+        text = (f"[1 · protocolos] {cmds['protocolos']}\n\n"
+                f"[2 · descubrimiento 60 s] {cmds['descubrimiento']}\n\n"
+                f"[3 · resumen] {cmds['resumen']}\n\n"
+                f"[4 · filtrado · {self.output_var.get()}] {cmds['filtrado']}\n{warn}")
+        self.filter_text.configure(state="normal")
+        self.filter_text.delete("1.0", "end")
+        self.filter_text.insert("1.0", text)
+        self.filter_text.configure(state="disabled")
+
+    def _copy_filter(self, key):
+        cmds = getattr(self, "_filter_cmds", {})
+        if key not in cmds:
+            self.status_var.set("Corrige los protocolos -R antes de copiar.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(cmds[key])
+        self.status_var.set(f"Copiado ({key}). Pégalo en la terminal de la HP 205.")
+
+    def _build_calibration(self, parent):
+        """Pestaña: calibrar -g y medir el piso de ruido sin saturar."""
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, pady=6)
+        self._label(frame, "CALIBRAR GANANCIA Y PISO DE RUIDO", fg=TEAL,
+                    font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(frame,
+                    "Sin AGC: la automática sube de más o se satura cerca de FM/celular y crea "
+                    "fantasmas. Ganancia manual moderada = lecturas limpias y repetibles.\n"
+                    "1) Lista los pasos reales de tu dongle.  2) Prueba ganancia media-baja y "
+                    "media-alta con rtl_power y analiza cada CSV (piso = mediana de bins).  "
+                    "3) Mide fino con integración/recorte y confirma con rtl_433 -M level "
+                    "(rssi/snr/noise por paquete). Usa frecuencia, ganancia y entorno del Panel RF.",
+                    fg=MUTED, font=("DejaVu Sans", 10), justify="left",
+                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 8))
+        self._label(frame, "Pasos de tu R828D (dB): " +
+                    " ".join(f"{g:g}" for g in VALID_GAINS),
+                    fg=AMBER, font=("DejaVu Sans Mono", 9), wraplength=1180,
+                    justify="left").pack(anchor="w", padx=14, pady=(0, 8))
+
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 4))
+        for text, var in (("Veo fantasmas / todo el espectro salta", self.ghosts_var),
+                          ("Pierdo paquetes de un sensor cercano", self.lost_var)):
+            tk.Checkbutton(row, text=text, variable=var, bg=PANEL, fg=TEXT,
+                           selectcolor=PANEL2, activebackground=PANEL,
+                           activeforeground=TEAL,
+                           command=self._update_calibration).pack(side="left", padx=(0, 18))
+        brow = tk.Frame(frame, bg=PANEL)
+        brow.pack(fill="x", padx=14, pady=(0, 4))
+        for text, key in (("Copiar lista ganancias", "ganancias"),
+                          ("Copiar pruebas", "pruebas"),
+                          ("Copiar análisis CSV", "analizar_alta"),
+                          ("Copiar medición fina", "fina"),
+                          ("Copiar -M level", "nivel_433")):
+            tk.Button(brow, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550",
+                      command=lambda k=key: self._copy_cal(k)).pack(side="left", padx=(0, 6))
+
+        self.cal_text = tk.Text(frame, height=18, width=118, bg="#050c0f", fg="#9fe8d8",
+                                relief="flat", wrap="word",
+                                font=("DejaVu Sans Mono", 10), padx=12, pady=8)
+        self.cal_text.pack(fill="both", expand=True, padx=10, pady=(4, 12))
+
+    def _update_calibration(self):
+        if not hasattr(self, "cal_text"):
+            return
+        freq, _mode, gain, env, ppm, _off = self._values()
+
+        def opt(var):
+            try:
+                return float(str(var.get()).replace(",", "."))
+            except ValueError:
+                return None
+        cmds = build_calibration(freq, gain, ppm, env)
+        cmds["pruebas"] = cmds["prueba_baja"] + "\n" + cmds["prueba_alta"]
+        self._cal_cmds = cmds
+        advice = calibration_advice(gain, env, noise=opt(self.noise_var),
+                                    peak=opt(self.peak_var),
+                                    ghosts=self.ghosts_var.get(), lost=self.lost_var.get())
+        text = (f"[1 · pasos reales] {cmds['ganancias']}\n\n"
+                f"[2a · prueba media-baja {cmds['_g_low']:.1f} dB] {cmds['prueba_baja']}\n"
+                f"[2b · prueba media-alta {cmds['_g_high']:.1f} dB] {cmds['prueba_alta']}\n"
+                f"[2c · piso de cada prueba] {cmds['analizar_baja']}\n"
+                f"                            {cmds['analizar_alta']}\n"
+                "     Bien: la señal real crece más que el piso. Mal: todo salta, líneas "
+                "falsas repetidas o el piso sube desproporcionado → saturación, baja -g.\n\n"
+                f"[3a · medición fina rtl_power] {cmds['fina']}\n"
+                f"[3b · nivel por paquete rtl_433] {cmds['nivel_433']}\n\n"
+                f"CONSEJO: {advice}")
+        self.cal_text.configure(state="normal")
+        self.cal_text.delete("1.0", "end")
+        self.cal_text.insert("1.0", text)
+        self.cal_text.configure(state="disabled")
+
+    def _copy_cal(self, key):
+        cmds = getattr(self, "_cal_cmds", {})
+        if key not in cmds:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(cmds[key])
+        self.status_var.set(f"Copiado ({key}). Pégalo en la terminal de la HP 205.")
+
+    def _build_scan(self, parent):
+        """Pestaña: escaneo automático y selección de frecuencia de escucha."""
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, pady=6)
+        self._label(frame, "ESCANEO Y SELECCIÓN DE ESCUCHA", fg=TEAL,
+                    font=("DejaVu Sans", 14, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(frame,
+                    "Barre la banda con rtl_power (dongle libre, sin rtl_tcp/GQRX abiertos), "
+                    "detecta picos sobre el piso de ruido y los rankea. Doble clic en un pico "
+                    "lo deja sintonizado en el Panel RF; «Lanzar escucha» abre la terminal con "
+                    "rtl_fm. También puedes cargar un CSV de rtl_power ya guardado.",
+                    fg=MUTED, font=("DejaVu Sans", 10), justify="left",
+                    wraplength=1180).pack(anchor="w", padx=14, pady=(0, 10))
+
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 4))
+        self._label(row, "Banda:").pack(side="left")
+        band_box = ttk.Combobox(row, textvariable=self.scan_band_var, state="readonly",
+                                values=list(SCAN_BANDS), width=28)
+        band_box.pack(side="left", padx=8)
+        band_box.bind("<<ComboboxSelected>>", lambda _e: self._update_scan())
+        self._label(row, "Umbral sobre el piso (dB):").pack(side="left", padx=(10, 0))
+        thr = tk.Entry(row, textvariable=self.scan_threshold_var, width=6, bg=PANEL2,
+                       fg=TEAL, insertbackground=TEAL, relief="flat",
+                       font=("DejaVu Sans Mono", 11))
+        thr.pack(side="left", padx=6)
+        for text, cmd in (("▶ Escanear ahora", self._run_scan),
+                          ("Cargar CSV…", self._load_scan_csv),
+                          ("Copiar comando escaneo", lambda: self._copy_scan("comando"))):
+            tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550", command=cmd).pack(side="left", padx=3)
+
+        self._label(frame, "", textvariable=self.scan_status_var, fg=AMBER,
+                    font=("DejaVu Sans", 10), wraplength=1180, justify="left").pack(
+            anchor="w", padx=14, pady=(4, 4))
+        self.scan_cmd_label = self._label(frame, "", fg=MUTED,
+                                          font=("DejaVu Sans Mono", 9), wraplength=1180,
+                                          justify="left")
+        self.scan_cmd_label.pack(anchor="w", padx=14, pady=(0, 6))
+
+        self.peak_list = tk.Listbox(frame, height=14, bg="#050c0f", fg="#9fe8d8",
+                                    selectbackground="#14333b", selectforeground=TEAL,
+                                    relief="flat", font=("DejaVu Sans Mono", 11),
+                                    activestyle="none")
+        self.peak_list.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.peak_list.bind("<Double-Button-1>", lambda _e: self._use_peak())
+
+        row = tk.Frame(frame, bg=PANEL)
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        for text, cmd in (("Usar frecuencia seleccionada", self._use_peak),
+                          ("Copiar comando de escucha", lambda: self._copy_scan("escucha")),
+                          ("▶ Lanzar escucha en terminal", self._launch_listen)):
+            tk.Button(row, text=text, bg="#14333b", fg=TEAL, relief="flat",
+                      activebackground="#1a4550", command=cmd).pack(side="left", padx=(0, 6))
+        self._peaks = []
+
+    def _update_scan(self):
+        if not hasattr(self, "scan_cmd_label"):
+            return
+        _freq, _mode, gain, _env, ppm, offset = self._values()
+        scan = build_scan(self.scan_band_var.get(), gain, ppm, offset)
+        self._scan = scan
+        self.scan_cmd_label.configure(text=scan["comando"].replace("\n", " "))
+
+    def _copy_scan(self, key):
+        if key == "escucha":
+            text = self._listen_command()
+            if not text:
+                self.status_var.set("Primero escanea y selecciona un pico.")
+                return
+        else:
+            self._update_scan()
+            text = self._scan["comando"]
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_var.set("Copiado. Pégalo en la terminal de la HP 205.")
+
+    def _analyze_scan(self, text, origin):
+        try:
+            threshold = float(str(self.scan_threshold_var.get()).replace(",", "."))
+        except ValueError:
+            threshold = 10.0
+        points = parse_rtl_power_csv(text)
+        if not points:
+            self.scan_status_var.set(f"{origin}: no se leyeron bins válidos del CSV.")
+            return
+        band = SCAN_BANDS[self.scan_band_var.get()]
+        floor, peaks, quiet = find_peaks(
+            points, threshold_db=threshold,
+            min_separation_mhz=max(band[3] * 3, 25) / 1000.0)
+        self._peaks = peaks
+        self.peak_list.delete(0, "end")
+        for i, peak in enumerate(peaks, 1):
+            self.peak_list.insert(
+                "end", f"{i:2d}. {peak['freq']:10.4f} MHz   {peak['level']:6.1f} dB   "
+                       f"SNR {peak['snr']:5.1f} dB   escucha en {band[2]}")
+        if peaks:
+            self.peak_list.selection_set(0)
+        self.scan_status_var.set(
+            f"{origin}: {len(points)} bins · piso de ruido {floor:.1f} dB · "
+            f"{len(peaks)} pico(s) sobre +{threshold:g} dB · canal más tranquilo "
+            f"{quiet['freq']:.4f} MHz ({quiet['level']:.1f} dB). "
+            "Doble clic en un pico para sintonizarlo.")
+
+    def _load_scan_csv(self):
+        path = filedialog.askopenfilename(
+            title="CSV de rtl_power", filetypes=[("CSV", "*.csv"), ("Todos", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                self._analyze_scan(fh.read(), os.path.basename(path))
+        except OSError as exc:
+            self.scan_status_var.set(f"No se pudo leer el CSV: {exc}")
+
+    def _run_scan(self):
+        if not shutil.which("rtl_power"):
+            self.scan_status_var.set(
+                "rtl_power no está en esta máquina: copia el comando y córrelo en la HP 205, "
+                "o carga el CSV resultante con «Cargar CSV…».")
+            return
+        _freq, _mode, gain, _env, ppm, offset = self._values()
+        scan = build_scan(self.scan_band_var.get(), gain, ppm, offset)
+        lo, hi, _m, bin_khz = SCAN_BANDS[self.scan_band_var.get()]
+        shift = offset if hi < 30 else 0
+        out = os.path.join(tempfile.gettempdir(), "panel_rf_escaneo.csv")
+        argv = ["rtl_power", "-f", f"{lo + shift:.3f}M:{hi + shift:.3f}M:{bin_khz}k",
+                "-g", f"{gain:.1f}", "-p", f"{ppm:.0f}", "-c", "20%", "-1", out]
+        self.scan_status_var.set(f"Escaneando {self.scan_band_var.get()}… "
+                                 "(dongle libre; puede tardar según el ancho)")
+
+        def work():
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+                if proc.returncode != 0:
+                    msg = (proc.stderr or proc.stdout or "error").strip().splitlines()
+                    self.after(0, lambda: self.scan_status_var.set(
+                        "rtl_power falló: " + (msg[-1] if msg else "sin detalle") +
+                        " (¿dongle ocupado por rtl_tcp/GQRX?)"))
+                    return
+                with open(out, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                self.after(0, lambda: self._analyze_scan(text, "Escaneo"))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.after(0, lambda: self.scan_status_var.set(f"Escaneo detenido: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _selected_peak(self):
+        sel = self.peak_list.curselection()
+        if sel and sel[0] < len(self._peaks):
+            return self._peaks[sel[0]]
+        return self._peaks[0] if self._peaks else None
+
+    def _listen_command(self):
+        peak = self._selected_peak()
+        if not peak:
+            return ""
+        _freq, _mode, gain, _env, ppm, offset = self._values()
+        mode = SCAN_BANDS[self.scan_band_var.get()][2]
+        cmds = build_commands(peak["freq"], mode, gain, ppm, offset)
+        return cmds.get("rtl_433") if 300 <= peak["freq"] <= 1000 and mode == "AM" \
+            else cmds["rtl_fm"]
+
+    def _use_peak(self):
+        peak = self._selected_peak()
+        if not peak:
+            self.status_var.set("Primero escanea y selecciona un pico.")
+            return
+        mode = SCAN_BANDS[self.scan_band_var.get()][2]
+        self._preset(round(peak["freq"], 4), mode,
+                     f"Pico del escaneo: {peak['level']:.1f} dB, SNR {peak['snr']:.1f} dB.")
+        self.notebook.select(0)
+        self.status_var.set(f"Sintonizado {peak['freq']:.4f} MHz en {mode}. "
+                            "Comando de escucha listo abajo.")
+
+    def _launch_listen(self):
+        cmd = self._listen_command()
+        if not cmd:
+            self.status_var.set("Primero escanea y selecciona un pico.")
+            return
+        self._use_peak()
+        for term in ("gnome-terminal", "xfce4-terminal", "konsole", "xterm"):
+            if shutil.which(term):
+                shell = f"{cmd}; echo; echo '— escucha terminada, Enter para cerrar —'; read"
+                args = [term, "--", "bash", "-lc", shell] if term != "xterm" \
+                    else [term, "-e", "bash", "-lc", shell]
+                try:
+                    subprocess.Popen(args)
+                    self.status_var.set(f"Escucha lanzada en {term}: {cmd}")
+                    return
+                except OSError:
+                    break
+        self.clipboard_clear()
+        self.clipboard_append(cmd)
+        self.status_var.set("Sin terminal gráfica detectada: comando copiado, pégalo en tu terminal.")
+
+    # -- mapa de bandas ---------------------------------------------------------
+    def _draw_map(self):
+        c = self.canvas
+        c.delete("all")
+        self._zones = []
+        w = max(c.winfo_width(), 600)
+        # HF 3-30 logarítmica
+        x0, x1, y = 70, int(w * 0.62), 30
+        c.create_text(12, y, text="HF", fill=AMBER, anchor="w", font=("DejaVu Sans", 11, "bold"))
+        c.create_line(x0, y, x1, y, fill="#2a4a55", width=3)
+        for f in (3, 3.5, 7, 10, 14, 18, 21, 24, 28, 30):
+            x = x0 + (math.log10(f / 3) / math.log10(10)) * (x1 - x0)
+            c.create_line(x, y - 6, x, y + 6, fill=AMBER)
+            c.create_text(x, y + 16, text=f"{f:g}", fill=MUTED, font=("DejaVu Sans", 8))
+        c.create_text(x0, 12, text="3–30 MHz SSB/CW/FT8 (clic para sintonizar; <24 MHz pide upconverter)",
+                      fill=MUTED, anchor="w", font=("DejaVu Sans", 9))
+        self._zones.append((x0, x1, y - 14, y + 14, "HF", None))
+        # ISM
+        freq, _mode, _gain, _env, _ppm, _off = self._values()
+        for i, (f, label, color) in enumerate([(433.92, "433", TEAL), (868.1, "868", MAGENTA),
+                                               (915.0, "915", "#b78cff")]):
+            bx = int(w * 0.68) + i * int(w * 0.105)
+            active = abs(freq - f) < 2
+            c.create_rectangle(bx, 12, bx + 78, 56, outline=color, width=3 if active else 1,
+                               fill="#14333b" if active else PANEL2)
+            c.create_text(bx + 39, 29, text=label, fill=color, font=("DejaVu Sans", 15, "bold"))
+            c.create_text(bx + 39, 47, text="MHz", fill=MUTED, font=("DejaVu Sans", 8))
+            self._zones.append((bx, bx + 78, 12, 56, f, "NFM" if f > 800 else "AM"))
+        if 3 <= freq <= 30:
+            x = x0 + (math.log10(freq / 3) / math.log10(10)) * (x1 - x0)
+            c.create_polygon(x - 6, y - 16, x + 6, y - 16, x, y - 6, fill=MAGENTA)
+        c.create_text(12, 70, text="868 = EU868 · en México LoRa/ISM es 915 (902–928) · solo recepción",
+                      fill=MUTED, anchor="w", font=("DejaVu Sans", 9))
+
+    def _map_click(self, event):
+        for x0, x1, y0, y1, target, mode in self._zones:
+            if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                if target == "HF":
+                    frac = (event.x - x0) / max(x1 - x0, 1)
+                    freq = 3 * (10 ** frac)
+                    mode = "LSB" if freq < 10 else "USB"
+                    self._preset(round(freq, 3), mode, "HF desde el mapa: ajusta fino en GQRX.")
+                else:
+                    self._preset(target, mode, "Preset ISM desde el mapa.")
+                return
+
+    # -- lógica de la vista -------------------------------------------------------
+    def _values(self):
+        def num(var, default):
+            try:
+                return float(str(var.get()).replace(",", "."))
+            except (ValueError, tk.TclError):
+                return default
+        freq = min(max(num(self.freq_var, 433.92), 0.1), 1766.0)
+        return (freq, self.mode_var.get() if self.mode_var.get() in MODES else "AM",
+                nearest_gain(self.gain_var.get()), self.env_var.get(),
+                num(self.ppm_var, -9), num(self.offset_var, 0))
+
+    def _preset(self, freq, mode, note):
+        self.freq_var.set(f"{freq:g}")
+        self.mode_var.set(mode)
+        self.note_var.set(note)
+        start, _lo, _hi = suggested_gain(freq, mode, self.env_var.get())
+        self.gain_var.set(start)
+        self.update_panel()
+
+    def _apply_suggested(self):
+        freq, mode, _g, env, _p, _o = self._values()
+        self.gain_var.set(suggested_gain(freq, mode, env)[0])
+        self.update_panel()
+
+    def update_panel(self, snap=True):
+        freq, mode, gain, env, ppm, offset = self._values()
+        if snap:
+            self.gain_var.set(gain)
+        self.gain_label.configure(text=f"Ganancia: {gain:.1f} dB (paso real del R828D)")
+
+        def opt(var):
+            try:
+                return float(str(var.get()).replace(",", "."))
+            except ValueError:
+                return None
+        text = recommendation(freq, mode, gain, env, ppm, offset,
+                              noise=opt(self.noise_var), peak=opt(self.peak_var))
+        self.result.configure(state="normal")
+        self.result.delete("1.0", "end")
+        self.result.insert("1.0", text)
+        self.result.configure(state="disabled")
+
+        cmds = build_commands(freq, mode, gain, ppm, offset)
+        self._cmds = cmds
+        self.commands.configure(state="normal")
+        self.commands.delete("1.0", "end")
+        self.commands.insert("1.0", "\n".join(f"[{k}] {v}" for k, v in cmds.items()))
+        self.commands.configure(state="disabled")
+        self._draw_map()
+        self._update_filter()
+        self._update_calibration()
+        self._update_scan()
+
+    def _copy(self, key):
+        cmds = getattr(self, "_cmds", {})
+        if key is None:
+            text = "\n".join(cmds.values())
+        elif key in cmds:
+            text = cmds[key]
+        else:
+            self.status_var.set(f"{key} no aplica a esta frecuencia.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_var.set("Copiado al portapapeles. Pégalo en la terminal de la HP 205.")
+
+    def _close(self):
+        freq, mode, gain, env, ppm, offset = self._values()
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+                json.dump({"freq": freq, "mode": mode, "gain": gain, "env": env,
+                           "ppm": ppm, "offset": offset,
+                           "proto": self.proto_var.get(), "model": self.model_var.get(),
+                           "sensor_id": self.sensor_id_var.get(),
+                           "channel": self.channel_var.get(),
+                           "broker": self.broker_var.get(),
+                           "output": self.output_var.get()}, fh)
+        except OSError:
+            pass
+        self.destroy()
+
+
+def main():
+    if "--self-test" in sys.argv:
+        return self_test()
+    if tk is None:
+        print("Falta Tkinter. En Ubuntu:  sudo apt install python3-tk")
+        return 2
+    PanelRF().mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
