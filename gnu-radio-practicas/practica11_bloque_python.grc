@@ -165,7 +165,7 @@ blocks:
     corr0: ppm
     dc_offset_mode0: '0'
     iq_balance_mode0: '0'
-    gain_mode0: '0'
+    gain_mode0: 'False'
     gain0: gain
     if_gain0: '20'
     bb_gain0: '20'
@@ -326,7 +326,7 @@ blocks:
     label1: '''Potencia'''
     unit1: ''''''
     factor1: '1'
-    color1: '"blue"'
+    color1: ("blue", "red")
     update_time: '0.10'
     gui_hint: 0,1,1,1
   states:

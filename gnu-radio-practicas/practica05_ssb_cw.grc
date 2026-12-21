@@ -207,7 +207,7 @@ blocks:
     corr0: ppm
     dc_offset_mode0: '0'
     iq_balance_mode0: '0'
-    gain_mode0: '0'
+    gain_mode0: 'False'
     gain0: gain
     if_gain0: '20'
     bb_gain0: '20'
@@ -397,11 +397,11 @@ blocks:
     comment: ''
     maxoutbuf: '0'
     minoutbuf: '0'
-    type: freq
+    type: complex
     name: '"Canal SSB 48 kSps"'
     fftsize: '1024'
     freqhalf: 'False'
-    wintype: firdes.WIN_BLACKMAN_hARRIS
+    wintype: window.WIN_BLACKMAN_hARRIS
     norm_window: 'False'
     fc: '0'
     bw: '48000'
@@ -416,7 +416,7 @@ blocks:
     update_time: '0.10'
     showports: 'False'
     gui_hint: 0,1,1,1
-    tr_mode: '0'
+    tr_mode: qtgui.TRIG_MODE_FREE
     tr_level: '0.0'
     tr_chan: '0'
     tr_tag: ''''''
