@@ -1,0 +1,348 @@
+options:
+  parameters:
+    author: Frijol para Manuel
+    catch_exceptions: 'True'
+    category: '[GRC Hier Blocks]'
+    cmake_opt: ''
+    comment: ''
+    copyright: ''
+    description: Envolvente Mag^2 + paso bajo en Time Sink. Decodifica con rtl_433.
+    gen_cmake: 'On'
+    gen_linking: dynamic
+    generate_options: qt_gui
+    hier_block_src_path: '.:'
+    id: practica09_433_ook
+    max_nouts: '0'
+    output_language: python
+    placement: (0,0)
+    qt_qss_theme: ''
+    realtime_scheduling: ''
+    run: 'True'
+    run_command: '{python} -u {filename}'
+    run_options: prompt
+    sizing_mode: fixed
+    thread_safe_setters: ''
+    title: Practica 9 - Actividad 433 MHz OOK
+    window_size: ''
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 8
+    rotation: 0
+    state: enabled
+blocks:
+- name: samp_rate
+  id: variable
+  parameters:
+    comment: Maximo estable del RTL en la HP 205
+    value: 2.4e6
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 76
+    rotation: 0
+    state: enabled
+- name: offset
+  id: variable
+  parameters:
+    comment: 'Offset tuning: pico DC fuera del canal'
+    value: 250e3
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 140
+    rotation: 0
+    state: enabled
+- name: freq
+  id: variable_qtgui_range
+  parameters:
+    comment: ''
+    gui_hint: 0,0,1,1
+    label: Frecuencia (Hz)
+    min_len: '200'
+    orient: QtCore.Qt.Horizontal
+    rangeType: float
+    start: 433.05e6
+    step: 10e3
+    stop: 434.79e6
+    value: 433.92e6
+    widget: counter
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 200
+    - 8
+    rotation: 0
+    state: enabled
+- name: gain
+  id: variable_qtgui_range
+  parameters:
+    comment: ''
+    gui_hint: 1,0,1,1
+    label: Ganancia RF (dB)
+    min_len: '200'
+    orient: QtCore.Qt.Horizontal
+    rangeType: float
+    start: '0'
+    step: '1'
+    stop: '49'
+    value: '40'
+    widget: counter_slider
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 440
+    - 8
+    rotation: 0
+    state: enabled
+- name: ppm
+  id: variable
+  parameters:
+    comment: PPM medido de tu dongle
+    value: '-9'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 680
+    - 8
+    rotation: 0
+    state: enabled
+- name: osmosdr_source_0
+  id: osmosdr_source
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: RTL2832U/R828D de Manuel, PPM -9. Solo recepcion.
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: fc32
+    args: '"rtl=0"'
+    sync: sync
+    num_mboards: '1'
+    clock_source0: ''
+    time_source0: ''
+    nchan: '1'
+    sample_rate: samp_rate
+    freq0: freq+offset
+    corr0: ppm
+    dc_offset_mode0: '0'
+    iq_balance_mode0: '0'
+    gain_mode0: '0'
+    gain0: gain
+    if_gain0: '20'
+    bb_gain0: '20'
+    ant0: ''''''
+    bw0: '0'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 220
+    rotation: 0
+    state: enabled
+- name: freq_xlating_fir_filter_xxx_0
+  id: freq_xlating_fir_filter_xxx
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: ccf
+    decim: '10'
+    taps: firdes.low_pass(1, samp_rate, 100e3, 20e3)
+    center_freq: -offset
+    samp_rate: samp_rate
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 320
+    - 220
+    rotation: 0
+    state: enabled
+- name: blocks_complex_to_mag_squared_0
+  id: blocks_complex_to_mag_squared
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 600
+    - 220
+    rotation: 0
+    state: enabled
+- name: single_pole_iir_filter_xx_0
+  id: single_pole_iir_filter_xx
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: float
+    alpha: '0.41'
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 840
+    - 220
+    rotation: 0
+    state: enabled
+- name: qtgui_time_sink_x_0
+  id: qtgui_time_sink_x
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: float
+    name: '"Envolvente OOK 433 MHz"'
+    size: '1024'
+    srate: '240000'
+    grid: 'False'
+    autoscale: 'False'
+    ymin: '-0.1'
+    ymax: '1.0'
+    ylabel: ''''''
+    yunit: ''''''
+    nconnections: '1'
+    update_time: '0.10'
+    showports: 'False'
+    gui_hint: 0,1,1,1
+    ctrlpanel: 'False'
+    legend: 'False'
+    axislabels: 'True'
+    label1: ''''''
+    width1: '1'
+    color1: '"blue"'
+    alpha1: '1.0'
+    style1: '1'
+    marker1: '-1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 1080
+    - 220
+    rotation: 0
+    state: enabled
+- name: qtgui_freq_sink_x_0
+  id: qtgui_freq_sink_x
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: freq
+    name: '"Canal 433 240 kSps"'
+    fftsize: '1024'
+    freqhalf: 'False'
+    wintype: firdes.WIN_BLACKMAN_hARRIS
+    norm_window: 'False'
+    fc: '0'
+    bw: '240000'
+    grid: 'False'
+    autoscale: 'False'
+    average: '0.05'
+    ymin: '-140'
+    ymax: '10'
+    label: ''''''
+    units: ''''''
+    nconnections: '1'
+    update_time: '0.10'
+    showports: 'False'
+    gui_hint: 1,1,1,1
+    tr_mode: '0'
+    tr_level: '0.0'
+    tr_chan: '0'
+    tr_tag: ''''''
+    ctrlpanel: 'False'
+    legend: 'False'
+    axislabels: 'True'
+    label1: ''''''
+    width1: '1'
+    color1: '"blue"'
+    alpha1: '1.0'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 320
+    - 420
+    rotation: 0
+    state: enabled
+- name: note_0
+  id: note
+  parameters:
+    note: 'PRACTICA 9: acciona un control/sensor 433 cercano: rafagas de pulsos
+
+      en el Time Sink. Alpha 0.41 ~ paso bajo 20 kHz a 240 kSps.
+
+      Para decodificar: cierra esto, libera el dongle y corre
+
+      rtl_433 -f 433.92M -p -9 -g 40'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 620
+    rotation: 0
+    state: enabled
+connections:
+- - osmosdr_source_0
+  - '0'
+  - freq_xlating_fir_filter_xxx_0
+  - '0'
+- - freq_xlating_fir_filter_xxx_0
+  - '0'
+  - blocks_complex_to_mag_squared_0
+  - '0'
+- - freq_xlating_fir_filter_xxx_0
+  - '0'
+  - qtgui_freq_sink_x_0
+  - '0'
+- - blocks_complex_to_mag_squared_0
+  - '0'
+  - single_pole_iir_filter_xx_0
+  - '0'
+- - single_pole_iir_filter_xx_0
+  - '0'
+  - qtgui_time_sink_x_0
+  - '0'
+metadata:
+  file_format: 1

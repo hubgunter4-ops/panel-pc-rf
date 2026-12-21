@@ -1,0 +1,390 @@
+options:
+  parameters:
+    author: Frijol para Manuel
+    catch_exceptions: 'True'
+    category: '[GRC Hier Blocks]'
+    cmake_opt: ''
+    comment: ''
+    copyright: ''
+    description: Embedded Python Block tras el Xlating FM + QT GUI Number Sink.
+    gen_cmake: 'On'
+    gen_linking: dynamic
+    generate_options: qt_gui
+    hier_block_src_path: '.:'
+    id: practica11_bloque_python
+    max_nouts: '0'
+    output_language: python
+    placement: (0,0)
+    qt_qss_theme: ''
+    realtime_scheduling: ''
+    run: 'True'
+    run_command: '{python} -u {filename}'
+    run_options: prompt
+    sizing_mode: fixed
+    thread_safe_setters: ''
+    title: Practica 11 - Bloque Python propio (medidor de potencia)
+    window_size: ''
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 8
+    rotation: 0
+    state: enabled
+blocks:
+- name: samp_rate
+  id: variable
+  parameters:
+    comment: Maximo estable del RTL en la HP 205
+    value: 2.4e6
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 76
+    rotation: 0
+    state: enabled
+- name: offset
+  id: variable
+  parameters:
+    comment: 'Offset tuning: pico DC fuera del canal'
+    value: 250e3
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 140
+    rotation: 0
+    state: enabled
+- name: freq
+  id: variable_qtgui_range
+  parameters:
+    comment: ''
+    gui_hint: 0,0,1,1
+    label: Frecuencia (Hz)
+    min_len: '200'
+    orient: QtCore.Qt.Horizontal
+    rangeType: float
+    start: 87.5e6
+    step: 100e3
+    stop: 108e6
+    value: 98.1e6
+    widget: counter
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 200
+    - 8
+    rotation: 0
+    state: enabled
+- name: gain
+  id: variable_qtgui_range
+  parameters:
+    comment: ''
+    gui_hint: 1,0,1,1
+    label: Ganancia RF (dB)
+    min_len: '200'
+    orient: QtCore.Qt.Horizontal
+    rangeType: float
+    start: '0'
+    step: '1'
+    stop: '49'
+    value: '25'
+    widget: counter_slider
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 440
+    - 8
+    rotation: 0
+    state: enabled
+- name: ppm
+  id: variable
+  parameters:
+    comment: PPM medido de tu dongle
+    value: '-9'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 680
+    - 8
+    rotation: 0
+    state: enabled
+- name: vol
+  id: variable_qtgui_range
+  parameters:
+    comment: ''
+    gui_hint: 3,0,1,1
+    label: Volumen
+    min_len: '200'
+    orient: QtCore.Qt.Horizontal
+    rangeType: float
+    start: '0'
+    step: '0.05'
+    stop: '1'
+    value: '0.5'
+    widget: counter_slider
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 920
+    - 8
+    rotation: 0
+    state: enabled
+- name: osmosdr_source_0
+  id: osmosdr_source
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: RTL2832U/R828D de Manuel, PPM -9. Solo recepcion.
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: fc32
+    args: '"rtl=0"'
+    sync: sync
+    num_mboards: '1'
+    clock_source0: ''
+    time_source0: ''
+    nchan: '1'
+    sample_rate: samp_rate
+    freq0: freq+offset
+    corr0: ppm
+    dc_offset_mode0: '0'
+    iq_balance_mode0: '0'
+    gain_mode0: '0'
+    gain0: gain
+    if_gain0: '20'
+    bb_gain0: '20'
+    ant0: ''''''
+    bw0: '0'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 220
+    rotation: 0
+    state: enabled
+- name: freq_xlating_fir_filter_xxx_0
+  id: freq_xlating_fir_filter_xxx
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: ccf
+    decim: '10'
+    taps: firdes.low_pass(1, samp_rate, 100e3, 20e3)
+    center_freq: -offset
+    samp_rate: samp_rate
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 320
+    - 220
+    rotation: 0
+    state: enabled
+- name: analog_wfm_rcv_0
+  id: analog_wfm_rcv
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    quad_rate: '240000'
+    audio_decimation: '5'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 640
+    - 220
+    rotation: 0
+    state: enabled
+- name: blocks_multiply_const_xx_0
+  id: blocks_multiply_const_xx
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: float
+    const: vol
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 880
+    - 220
+    rotation: 0
+    state: enabled
+- name: audio_sink_0
+  id: audio_sink
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    samp_rate: '48000'
+    device_name: ''''''
+    ok_to_block: 'True'
+    num_inputs: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 1080
+    - 220
+    rotation: 0
+    state: enabled
+- name: epy_block_0
+  id: epy_block
+  parameters:
+    _source_code: "import numpy as np\nfrom gnuradio import gr\n\n\nclass blk(gr.sync_block):\n    \"\"\
+      \"Medidor de potencia media del canal (Practica 11).\n\n    Entrada compleja, salida float: cada\
+      \ muestra de salida es la\n    potencia media del bloque de entrada que la acompana.\n    Va tras\
+      \ el Xlating (240 kSps): a 2.4 MSps Python no da abasto.\n    \"\"\"\n\n    def __init__(self):\n\
+      \        gr.sync_block.__init__(\n            self,\n            name='Medidor potencia',\n    \
+      \        in_sig=[np.complex64],\n            out_sig=[np.float32],\n        )\n\n    def work(self,\
+      \ input_items, output_items):\n        inp = input_items[0]\n        out = output_items[0]\n   \
+      \     out[:] = np.mean(np.abs(inp) ** 2)\n        return len(output_items[0])\n"
+    affinity: ''
+    alias: ''
+    comment: Medidor de potencia media
+    maxoutbuf: '0'
+    minoutbuf: '0'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 640
+    - 420
+    rotation: 0
+    state: enabled
+- name: blocks_keep_one_in_n_0
+  id: blocks_keep_one_in_n
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: float
+    n: '2400'
+    vlen: '1'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 880
+    - 420
+    rotation: 0
+    state: enabled
+- name: qtgui_number_sink_0
+  id: qtgui_number_sink
+  parameters:
+    affinity: ''
+    alias: ''
+    comment: ''
+    maxoutbuf: '0'
+    minoutbuf: '0'
+    type: float
+    name: '"Potencia media del canal"'
+    autoscale: 'True'
+    avg: '0.1'
+    graph_type: qtgui.NUM_GRAPH_HORIZ
+    nconnections: '1'
+    min: '0'
+    max: '1'
+    label1: '''Potencia'''
+    unit1: ''''''
+    factor1: '1'
+    color1: '"blue"'
+    update_time: '0.10'
+    gui_hint: 0,1,1,1
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 1080
+    - 420
+    rotation: 0
+    state: enabled
+- name: note_0
+  id: note
+  parameters:
+    note: 'PRACTICA 11: doble clic en el bloque Python para ver/editar su codigo.
+
+      El numero sube al sintonizar una estacion y baja en ruido.
+
+      Keep 1 in 2400 deja la lectura a 100 Hz. Errores clasicos:
+
+      olvidar numpy o devolver 0 en work() (congela el flowgraph).'
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate:
+    - 8
+    - 620
+    rotation: 0
+    state: enabled
+connections:
+- - osmosdr_source_0
+  - '0'
+  - freq_xlating_fir_filter_xxx_0
+  - '0'
+- - freq_xlating_fir_filter_xxx_0
+  - '0'
+  - analog_wfm_rcv_0
+  - '0'
+- - freq_xlating_fir_filter_xxx_0
+  - '0'
+  - epy_block_0
+  - '0'
+- - analog_wfm_rcv_0
+  - '0'
+  - blocks_multiply_const_xx_0
+  - '0'
+- - blocks_multiply_const_xx_0
+  - '0'
+  - audio_sink_0
+  - '0'
+- - epy_block_0
+  - '0'
+  - blocks_keep_one_in_n_0
+  - '0'
+- - blocks_keep_one_in_n_0
+  - '0'
+  - qtgui_number_sink_0
+  - '0'
+metadata:
+  file_format: 1
