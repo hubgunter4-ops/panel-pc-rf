@@ -21,3 +21,26 @@
 - Firmware incluido reconstruido desde base64: SHA coincide.
 - `py_compile` panel + módulo: OK.
 - **No se flasheó ninguna placa**; sin probar en hardware real.
+
+## Corrección visibilidad pestaña (2026-12-24, reporte Manuel «no se ve»)
+- **Causa:** la pestaña sí estaba en `main` (`fd4f2b2`, blob `124da4f`),
+  pero era la 7ª con etiquetas largas («Filtro rtl_433: un sensor»,
+  «Calibrar ganancia / ruido»…): `ttk.Notebook` no desplaza pestañas y
+  NiceMCU Media OS quedaba cortada fuera de pantalla en ventanas
+  <1280 px o con fuente más grande. A 1280 px apenas cabía al borde.
+- **Arreglo en `panel/panel_rf_tkinter.py`:**
+  - Etiquetas cortas (`TAB_LABELS`): Panel RF / Filtro rtl_433 /
+    Calibrar / Escaneo / Automatización / Historial / NiceMCU Media OS,
+    padding y fuente de pestaña reducidos. Self-test exige que la
+    pestaña exista y que el total de etiquetas quepa (≤90 caracteres).
+  - Botón «▶ NiceMCU Media OS» en el encabezado, siempre visible,
+    salta directo a la pestaña.
+  - Arranque directo: `python3 main.py tkinter --media`
+    (o `python3 panel/panel_rf_tkinter.py --media`).
+  - Botones de la pestaña en su propia fila con etiquetas cortas:
+    «2) Flashear Media OS» ya no se sale a 1024 px.
+- **Verificación (Xvfb, ventana real):** a 1024×700 y a 880×600 las
+  7 pestañas responden al barrido `identify tab` (índices 0–6),
+  `--media` abre con NiceMCU Media OS seleccionada, captura revisada.
+  `--self-test` OK, `nicemcu_media.py` self-test OK, `py_compile` OK.
+- En la HP 205: `git pull` y `python3 main.py tkinter --media`.

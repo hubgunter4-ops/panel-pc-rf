@@ -6,6 +6,7 @@ Para el dongle RTL2832/R828D de Manuel (HP 205, Ubuntu). Solo recepción.
 
 Uso:
     python3 panel_rf.py              abre el panel
+    python3 panel_rf.py --media      abre directo en la pestaña NiceMCU Media OS
     python3 panel_rf.py --self-test  prueba la lógica sin abrir ventana
 
 Si falta Tkinter en Ubuntu:  sudo apt install python3-tk
@@ -1360,6 +1361,9 @@ class RecipeRunner:
 
 
 def self_test():
+    # La pestaña NiceMCU Media OS debe caber visible junto a las demás.
+    assert "NiceMCU Media OS" in TAB_LABELS, TAB_LABELS
+    assert sum(len(t) for t in TAB_LABELS) <= 90, TAB_LABELS
     assert nearest_gain(33) == 32.8
     assert nearest_gain(50) == 49.6
     lam, quarter, _ = antenna(433.92)
@@ -1469,10 +1473,15 @@ def self_test():
 BG, PANEL, PANEL2 = "#071014", "#0d1b22", "#12242e"
 TEAL, MAGENTA, AMBER, TEXT, MUTED = "#19e3c2", "#ff3ea5", "#ffb347", "#e8f4f2", "#8fb3ad"
 CONFIG_PATH = os.path.expanduser("~/.panel_rf.json")
+# Etiquetas CORTAS a propósito: ttk.Notebook no desplaza pestañas; con
+# etiquetas largas la última (NiceMCU Media OS) quedaba fuera de pantalla
+# en ventanas <1280 px o con fuente grande. No alargar sin medir.
+TAB_LABELS = ["Panel RF", "Filtro rtl_433", "Calibrar", "Escaneo",
+              "Automatización", "Historial", "NiceMCU Media OS"]
 
 
 class PanelRF(tk.Tk if tk else object):
-    def __init__(self):
+    def __init__(self, start_tab=None):
         super().__init__()
         self.title("Panel RF — 433/868/915 MHz · HF SSB/CW/FT8")
         self.configure(bg=BG)
@@ -1529,6 +1538,8 @@ class PanelRF(tk.Tk if tk else object):
         self._zones = []
 
         self._build()
+        if start_tab == "media":
+            self._show_media_tab()
         self.update_panel()
         self.protocol("WM_DELETE_WINDOW", self._close)
 
@@ -1542,6 +1553,12 @@ class PanelRF(tk.Tk if tk else object):
         header.pack(fill="x", padx=12, pady=(10, 2))
         tk.Label(header, text="📡 PANEL RF", bg=BG, fg=TEAL,
                  font=("DejaVu Sans", 20, "bold")).pack(side="left")
+        # Acceso directo visible siempre, aunque las pestañas no quepan.
+        # Se empaqueta ANTES que el subtítulo para que nunca se corte.
+        tk.Button(header, text="▶ NiceMCU Media OS", command=self._show_media_tab,
+                  bg="#14333b", fg=TEAL, activebackground=PANEL2,
+                  activeforeground=TEAL, font=("DejaVu Sans", 10, "bold"),
+                  padx=10, pady=4).pack(side="right", pady=(4, 0))
         tk.Label(header, text=" 433 / 868 / 915 MHz · HF 3–30 MHz SSB/CW/FT8 · RTL2832/R828D",
                  bg=BG, fg=MUTED, font=("DejaVu Sans", 11)).pack(side="left", pady=(8, 0))
 
@@ -1552,7 +1569,7 @@ class PanelRF(tk.Tk if tk else object):
             pass
         style.configure("TNotebook", background=BG, borderwidth=0)
         style.configure("TNotebook.Tab", background=PANEL2, foreground=MUTED,
-                        padding=(14, 6), font=("DejaVu Sans", 10, "bold"))
+                        padding=(8, 6), font=("DejaVu Sans", 9, "bold"))
         style.map("TNotebook.Tab", background=[("selected", "#14333b")],
                   foreground=[("selected", TEAL)])
         style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2,
@@ -1574,14 +1591,12 @@ class PanelRF(tk.Tk if tk else object):
         outer_auto, tab_auto = self._scrollable_tab()
         outer_hist, tab_hist = self._scrollable_tab()
         outer_media, tab_media = self._scrollable_tab()
-        self.notebook.add(outer_panel, text="  Panel RF  ")
-        self.notebook.add(outer_filter, text="  Filtro rtl_433: un sensor  ")
-        self.notebook.add(outer_cal, text="  Calibrar ganancia / ruido  ")
-        self.notebook.add(outer_scan, text="  Escaneo y escucha  ")
-        self.notebook.add(outer_auto, text="  Automatización  ")
-        self.notebook.add(outer_hist, text="  Historial  ")
-        self.notebook.add(outer_media, text="  NiceMCU Media OS  ")
+        for outer, label in zip(
+                (outer_panel, outer_filter, outer_cal, outer_scan,
+                 outer_auto, outer_hist, outer_media), TAB_LABELS):
+            self.notebook.add(outer, text=f"  {label}  ")
         self._tab_filter = tab_filter
+        self._tab_media_outer = outer_media
 
         self.canvas = tk.Canvas(tab_panel, height=62, bg=PANEL, highlightthickness=1,
                                 highlightbackground="#1d3a44")
@@ -1606,6 +1621,12 @@ class PanelRF(tk.Tk if tk else object):
         self._build_auto(tab_auto)
         self._build_historial(tab_hist)
         self._build_nicemcu_media(tab_media)
+
+    def _show_media_tab(self):
+        """Salta a la pestaña NiceMCU Media OS (botón del encabezado/--media)."""
+        outer = getattr(self, "_tab_media_outer", None)
+        if outer is not None and hasattr(self, "notebook"):
+            self.notebook.select(outer)
 
     def _build_nicemcu_media(self, parent):
         """Flashear Frijol Media OS en NiceMCU_32S: unzip, SHA, respaldo, esptool."""
@@ -1687,11 +1708,12 @@ class PanelRF(tk.Tk if tk else object):
                 return
             run(nicemcu_media.flash_command(port, self._media_bin),
                 lambda ok: log("✓ Flasheado. Reinicia la placa." if ok else "✗ Flasheo falló"))
-        for text, fn in (("Usar firmware incluido (verifica SHA)", use_included),
+        row2 = tk.Frame(frame, bg=PANEL); row2.pack(fill="x", padx=10, pady=(0, 6))
+        for text, fn in (("Firmware incluido (SHA)", use_included),
                          ("Descomprimir ZIP… (unzip)", unzip_zip),
                          ("1) Respaldo completo…", backup),
                          ("2) Flashear Media OS", flash)):
-            tk.Button(row, text=text, command=fn, bg=PANEL2, fg=TEAL,
+            tk.Button(row2, text=text, command=fn, bg=PANEL2, fg=TEAL,
                       font=("DejaVu Sans", 9, "bold")).pack(side="left", padx=4)
         self._media_log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         if nicemcu_media is None:
@@ -3208,7 +3230,7 @@ def main():
     if tk is None:
         print("Falta Tkinter. En Ubuntu:  sudo apt install python3-tk")
         return 2
-    PanelRF().mainloop()
+    PanelRF(start_tab="media" if "--media" in sys.argv else None).mainloop()
     return 0
 
 
