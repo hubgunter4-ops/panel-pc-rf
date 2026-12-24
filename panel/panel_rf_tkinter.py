@@ -33,6 +33,12 @@ except ImportError:  # permite --self-test aunque falte python3-tk
     filedialog = None
     messagebox = None
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import nicemcu_media
+except ImportError:
+    nicemcu_media = None
+
 # ----------------------------------------------------------------------------
 # Datos y lógica (probable sin GUI)
 # ----------------------------------------------------------------------------
@@ -1567,12 +1573,14 @@ class PanelRF(tk.Tk if tk else object):
         outer_scan, tab_scan = self._scrollable_tab()
         outer_auto, tab_auto = self._scrollable_tab()
         outer_hist, tab_hist = self._scrollable_tab()
+        outer_media, tab_media = self._scrollable_tab()
         self.notebook.add(outer_panel, text="  Panel RF  ")
         self.notebook.add(outer_filter, text="  Filtro rtl_433: un sensor  ")
         self.notebook.add(outer_cal, text="  Calibrar ganancia / ruido  ")
         self.notebook.add(outer_scan, text="  Escaneo y escucha  ")
         self.notebook.add(outer_auto, text="  Automatización  ")
         self.notebook.add(outer_hist, text="  Historial  ")
+        self.notebook.add(outer_media, text="  NiceMCU Media OS  ")
         self._tab_filter = tab_filter
 
         self.canvas = tk.Canvas(tab_panel, height=62, bg=PANEL, highlightthickness=1,
@@ -1597,6 +1605,99 @@ class PanelRF(tk.Tk if tk else object):
         self._build_scan(tab_scan)
         self._build_auto(tab_auto)
         self._build_historial(tab_hist)
+        self._build_nicemcu_media(tab_media)
+
+    def _build_nicemcu_media(self, parent):
+        """Flashear Frijol Media OS en NiceMCU_32S: unzip, SHA, respaldo, esptool."""
+        frame = tk.Frame(parent, bg=PANEL, highlightthickness=1,
+                         highlightbackground="#1d3a44")
+        frame.pack(fill="both", expand=True, padx=6, pady=6)
+        self._label(frame, "NICEMCU MEDIA OS — JPG / MJPEG / UNZIP en placa",
+                    fg=TEAL, font=("DejaVu Sans", 12, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        self._label(frame, "⚠ Flashear REEMPLAZA Marauder/Bruce. Primero respaldo completo (4 MB).",
+                    fg="#ffb347").pack(anchor="w", padx=10)
+        self._media_bin = None
+        self._media_port = tk.StringVar(value="")
+        self._media_log = tk.Text(frame, height=16, bg=PANEL2, fg=TEXT,
+                                  font=("DejaVu Sans Mono", 9))
+        row = tk.Frame(frame, bg=PANEL); row.pack(fill="x", padx=10, pady=6)
+        tk.Label(row, text="Puerto:", bg=PANEL, fg=TEXT).pack(side="left")
+        ports = nicemcu_media.list_serial_ports() if nicemcu_media else []
+        if ports:
+            self._media_port.set(ports[0])
+        ttk.Combobox(row, textvariable=self._media_port, values=ports,
+                     width=18).pack(side="left", padx=6)
+        def log(msg):
+            self._media_log.insert("end", msg + "\n"); self._media_log.see("end")
+        def run(cmd, done):
+            log("$ " + " ".join(cmd))
+            def work():
+                try:
+                    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                    self.after(0, log, (p.stdout or "")[-3000:] + (p.stderr or "")[-1000:])
+                    self.after(0, done, p.returncode == 0)
+                except Exception as e:  # noqa: BLE001
+                    self.after(0, log, f"✗ {e}"); self.after(0, done, False)
+            threading.Thread(target=work, daemon=True).start()
+        def use_included():
+            try:
+                dest = os.path.join(tempfile.gettempdir(), "frijol-media-os")
+                path, sha = nicemcu_media.materialize_included_firmware(dest)
+                self._media_bin = path
+                log(f"✓ Firmware incluido listo: {path}\n  SHA-256 {sha}")
+            except Exception as e:  # noqa: BLE001
+                log(f"✗ {e}")
+        def unzip_zip():
+            zp = filedialog.askopenfilename(title="ZIP de Media OS / media",
+                                            filetypes=[("ZIP", "*.zip")])
+            if not zp:
+                return
+            try:
+                dest = os.path.join(os.path.dirname(zp),
+                                    os.path.splitext(os.path.basename(zp))[0] + "-extraido")
+                got = nicemcu_media.safe_extract_zip(zp, dest)
+                log(f"✓ Descomprimidos {len(got)} archivos en {dest}")
+                for g in got[:30]:
+                    log("  " + g)
+                found = nicemcu_media.find_merged_bin(dest)
+                if found:
+                    self._media_bin = found
+                    log(f"✓ merged.bin: {found}\n  SHA-256 {nicemcu_media.sha256_file(found)}")
+            except Exception as e:  # noqa: BLE001
+                log(f"✗ unzip: {e}")
+        def backup():
+            port = self._media_port.get().strip()
+            if not port:
+                log("✗ Elige puerto (conecta la NiceMCU por USB)"); return
+            dest = filedialog.asksaveasfilename(title="Respaldo flash completo",
+                                                defaultextension=".bin",
+                                                initialfile="nicemcu-respaldo.bin")
+            if not dest:
+                return
+            run(nicemcu_media.backup_command(port, dest),
+                lambda ok: log("✓ Respaldo listo: " + dest if ok else "✗ Respaldo falló"))
+        def flash():
+            port = self._media_port.get().strip()
+            if not port or not self._media_bin:
+                log("✗ Falta puerto o firmware (usa el incluido o descomprime un ZIP)"); return
+            if not messagebox.askyesno(
+                    "Flashear Media OS",
+                    f"Se reemplaza el firmware actual (Marauder/Bruce) en {port}.\n"
+                    f"Bin: {self._media_bin}\n¿Ya tienes respaldo completo?"):
+                return
+            run(nicemcu_media.flash_command(port, self._media_bin),
+                lambda ok: log("✓ Flasheado. Reinicia la placa." if ok else "✗ Flasheo falló"))
+        for text, fn in (("Usar firmware incluido (verifica SHA)", use_included),
+                         ("Descomprimir ZIP… (unzip)", unzip_zip),
+                         ("1) Respaldo completo…", backup),
+                         ("2) Flashear Media OS", flash)):
+            tk.Button(row, text=text, command=fn, bg=PANEL2, fg=TEAL,
+                      font=("DejaVu Sans", 9, "bold")).pack(side="left", padx=4)
+        self._media_log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        if nicemcu_media is None:
+            log("✗ Falta panel/nicemcu_media.py junto al panel")
+        elif not nicemcu_media.esptool_cmd():
+            log("⚠ esptool no encontrado: pip install esptool")
 
     def _build_presets(self, main):
         frame = tk.Frame(main, bg=PANEL, highlightthickness=1, highlightbackground="#1d3a44")
